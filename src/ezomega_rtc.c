@@ -122,6 +122,30 @@ bool ez_clock_read(t_dec_date *d) {
   return true;
 }
 
+#ifdef NO_SUPERCARD_INIT
+
+// Reads the clock from the in-game menu. The game might be using the clock too: do not
+// interfere if it's in the middle of something, and leave the GPIO port as it was.
+bool ez_clock_peek(bool used_by_game, t_dec_date *d) {
+  ez_set_rtc(1);
+  // The port can only be read if it's enabled, it returns some ROM contents otherwise.
+  const uint16_t enable = GPIO_ENABLE, dir = GPIO_DIR, data = GPIO_DATA;
+  const bool enabled = enable == 1 && dir < 16 && data < 16;
+  bool ret = false;
+  if (!enabled || !(data & PIN_CS)) {
+    ret = ez_clock_read(d);
+    if (enabled) {
+      GPIO_ENABLE = 1;
+      GPIO_DIR = dir;
+    }
+  }
+  if (!used_by_game)
+    ez_set_rtc(0);
+  return ret;
+}
+
+#else
+
 static uint8_t to_bcd(unsigned v) {
   return ((v / 10) << 4) | (v % 10);
 }
@@ -203,4 +227,6 @@ const char *ez_clock_check() {
 
   return msg;
 }
+
+#endif
 

@@ -45,6 +45,9 @@ How it differs from the Supercard version
  - RTC: the clock in the cart is used by default. The emulated clock is optional.
    The time is displayed in the top bar, use Tools > Set the clock to change it. If the
    battery is empty the clock restarts every time the console is powered off.
+   The emulated clock starts using the cart's time, unless some later time is configured.
+ - In-game menu: displays the time (except if the game is using the clock right then) and
+   can put the console to sleep, press Start+Select to wake it up.
  - NOR games live in a separate 64MiB chip, never in the kernel chip.
  - Fire Emblem, Classic NES and a few others use patches from EZ-Flash's kernel.
 

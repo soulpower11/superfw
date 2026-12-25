@@ -27,8 +27,13 @@ ENTRY(entrypoint)
 MEMORY {
     /* Run from a EWRAM mirror (for better NDS support!) */
     IWRAM   : ORIGIN = 0x03000000, LENGTH = 32K
+#ifdef EZFLASH_OMEGA
+    /* This cart has no NDS mode, only the last KB is reserved */
+    EWRAM   : ORIGIN = 0x027C0000, LENGTH = 255K
+#else
     /* Limit fw to 251KB, so we can fit NDS mode */
     EWRAM   : ORIGIN = 0x027C0000, LENGTH = 251K
+#endif
 }
 
 /* Set stack pointers the same way as the BIOS */

@@ -43,6 +43,7 @@ void ez_psram_write(uint32_t offset, const void *src, unsigned size);
 // The cart's clock. Reading fails if there's no valid date and time.
 bool ez_clock_read(t_dec_date *d);
 bool ez_clock_set(const t_dec_date *d);
+bool ez_clock_peek(bool used_by_game, t_dec_date *d);     // For the in-game menu
 // Checks the clock and its battery, returns a message for the user.
 const char *ez_clock_check();
 

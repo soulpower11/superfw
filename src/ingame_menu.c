@@ -611,11 +611,32 @@ void draw_popup(uint8_t *fb) {
   selbarpos = NOSELBAR;   // Disable bar to ensure we do not overdraw
 }
 
-// The Omega writes saves to the SD card on its own.
+// The Omega writes saves to the SD card on its own. There's an extra option for sleeping.
 #ifdef EZFLASH_OMEGA
-  #define MAIN_OPTS   5
+  #define MAIN_OPTS   6
+  #define MAIN_YPOS(n)     (36 + 19*(n))
 #else
   #define MAIN_OPTS   6
+  #define MAIN_YPOS(n)     (36 + 19*((n) + 1))
+#endif
+
+#ifdef EZFLASH_OMEGA
+static unsigned clock_timer;
+
+// Displays the time in the corner, unless the clock is not working.
+static void draw_clock(uint8_t *fb) {
+  static char text[6];
+  if (!clock_timer) {
+    t_dec_date d;
+    clock_timer = 60;
+    if (ez_clock_peek(!has_rtc_support, &d))
+      npf_snprintf(text, sizeof(text), "%02d:%02d", d.hour, d.min);
+    else
+      text[0] = 0;
+  }
+  clock_timer--;
+  draw_text_center(text, fb, 216, 4, FG_COLOR);
+}
 #endif
 
 void draw_main_menu(uint8_t *fb, unsigned framen) {
@@ -625,9 +646,13 @@ void draw_main_menu(uint8_t *fb, unsigned framen) {
   #ifndef EZFLASH_OMEGA
   draw_text(msgs[ingame_menu_lang][IMENU_MAIN2_FLUSH_SAVE], fb, 24, 36 + 19*2, !savefile_pattern[0] ? SH_COLOR : HI_COLOR);
   #endif
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN3_SSTATE],     fb, 24, 36 + 19*(MAIN_OPTS-3), !havess ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN4_RTC],        fb, 24, 36 + 19*(MAIN_OPTS-2), !has_rtc_support ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN5_CHEATS],     fb, 24, 36 + 19*(MAIN_OPTS-1), !cheat_base_addr ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN3_SSTATE],     fb, 24, MAIN_YPOS(2), !havess ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN4_RTC],        fb, 24, MAIN_YPOS(3), !has_rtc_support ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN5_CHEATS],     fb, 24, MAIN_YPOS(4), !cheat_base_addr ? SH_COLOR : HI_COLOR);
+  #ifdef EZFLASH_OMEGA
+  draw_text("Sleep (wake up: Start+Select)", fb, 24, MAIN_YPOS(5), HI_COLOR);
+  draw_clock(fb);
+  #endif
 
   selbarpos = 36 + 19*copt;
 }
@@ -1113,6 +1138,50 @@ void rtckey(uint16_t keyp) {
   }
 }
 
+#ifdef EZFLASH_OMEGA
+#define REG_SOUND32(n)     (((volatile uint32_t*)0x04000060)[n])     // Sound regs and wave RAM
+#define REG_SOUNDCNT_X32   (*(volatile uint32_t*)0x04000084)
+#define REG_KEYCNT         (*(volatile uint16_t*)0x04000132)
+#define IRQ_KEYPAD         0x1000
+
+// Stops the console until Start+Select are pressed. IRQs are disabled at this point.
+bool action_sleep() {
+  uint32_t snd[16];
+  for (unsigned i = 0; i < 16; i++)
+    snd[i] = REG_SOUND32(i);
+  const uint16_t ie = REG_IE, keycnt = REG_KEYCNT, dispcnt = REG_DISPCNT;
+
+  // Wait until all buttons are released
+  while ((REG_KEYINPUT & 0x3FF) != 0x3FF);
+
+  REG_KEYCNT = 0xC000 | KEY_BUTTSTA | KEY_BUTTSEL;     // IRQ when all of them are pressed
+  REG_IE = IRQ_KEYPAD;
+  REG_IF = IRQ_KEYPAD;
+  REG_SOUNDCNT_X32 = 0;
+  REG_DISPCNT = dispcnt | 0x80;
+
+  while (!(REG_IF & IRQ_KEYPAD))
+    asm volatile("swi 0x03" ::: "r0", "r1", "r2", "r3", "r12", "lr", "memory");
+
+  // Wait for the buttons again, the menu (or the game) should not see them.
+  while ((REG_KEYINPUT & 0x3FF) != 0x3FF);
+
+  REG_KEYCNT = keycnt;
+  REG_IF = IRQ_KEYPAD;
+  REG_IE = ie;
+
+  // Turn the sound on first, otherwise other registers cannot be written.
+  REG_SOUNDCNT_X32 = snd[9];
+  for (unsigned i = 0; i < 16; i++)
+    REG_SOUND32(i) = snd[i];
+
+  while ((REG_VCOUNT & ~7) != 160);
+  REG_DISPCNT = dispcnt;
+  clock_timer = 0;
+  return false;
+}
+#endif
+
 bool action_write_rtc() {
   // Write to the emulated RTC register
   set_undef_lrsp(date2timestamp(&rtc_date), rtc_speed);
@@ -1134,6 +1203,9 @@ const menu_action_fn mainacts[] = {
   action_sstate_menu,
   action_rtc_menu,
   action_cheats_menu,
+  #ifdef EZFLASH_OMEGA
+  action_sleep,
+  #endif
 };
 const menu_action_fn resetacts[] = {
   action_reset_game,
@@ -1274,6 +1346,10 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
   setup_video_frame();
 
   unsigned framen = 0;
+
+  #ifdef EZFLASH_OMEGA
+  clock_timer = 0;
+  #endif
 
   num_mem_savestates = MIN(MAX_MEM_SLOTS, (scratch_size >> 10) / SAVESTATE_SIZE_KB);
   num_dsk_savestates = savestate_pattern[0] ? MAX_DISK_SLOTS : 0;

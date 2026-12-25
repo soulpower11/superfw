@@ -826,6 +826,10 @@ static void prepare_gba_cheats(const char *gcode, uint8_t ver, t_load_gba_lcfg *
   data->use_cheats = enable_cheats && data->cheats_found && prefer_cheats;
 }
 
+#ifdef EZFLASH_OMEGA
+static uint32_t auto_rtcval;            // RTC value, if it comes from the cart's clock.
+#endif
+
 static void prepare_gba_settings(t_load_gba_lcfg *data, bool uses_dsaving, uint32_t rtcts, bool game_no_save) {
   // Calculate the .sav file name, and check its existance.
   data->savefile_found = check_file_exists(data->savefn);
@@ -856,6 +860,22 @@ static void prepare_gba_settings(t_load_gba_lcfg *data, bool uses_dsaving, uint3
   }
 
   data->rtcval = rtcts;
+  #ifdef EZFLASH_OMEGA
+  // Use the cart's clock, unless a specific time was requested (or the clock is wrong).
+  auto_rtcval = 0;
+  t_dec_date now;
+  if (rtcts == rtcvalue_default && ez_clock_read(&now) && date2timestamp(&now) > rtcts)
+    data->rtcval = auto_rtcval = date2timestamp(&now);
+  #endif
+}
+
+// The value to save for this game, so that it keeps on using the cart's clock.
+static uint32_t saved_rtcval(uint32_t rtcval) {
+  #ifdef EZFLASH_OMEGA
+  if (auto_rtcval && rtcval == auto_rtcval)
+    return rtcvalue_default;
+  #endif
+  return rtcval;
 }
 
 
@@ -2573,7 +2593,7 @@ static void keypress_popup_loadgba(unsigned newkeys) {
       };
       t_rom_launch_settings lh_sett = {
         .use_cheats = spop.p.load.l.use_cheats,
-        .rtcts = spop.p.load.l.rtcval
+        .rtcts = saved_rtcval(spop.p.load.l.rtcval)
       };
 
       save_rom_settings(spop.p.load.i.romfn, &ld_sett, &lh_sett);
@@ -2940,7 +2960,7 @@ static void keypress_popup_norload(unsigned newkeys) {
       };
       t_rom_launch_settings lh_sett = {
         .use_cheats = spop.p.norld.l.use_cheats,
-        .rtcts = spop.p.norld.l.rtcval
+        .rtcts = saved_rtcval(spop.p.norld.l.rtcval)
       };
 
       // We load the loading settings to ensure we do not overwrite them.
