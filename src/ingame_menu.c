@@ -28,15 +28,25 @@
 #include "res/logo.h"
 #include "fatfs/ff.h"
 #include "supercard_driver.h"
+#ifdef EZFLASH_OMEGA
+  #include "ezomega.h"
+#endif
 #include "res/icons-menu.h"
 #include "ingame.h"
 
 #include "directsave.h"
 
-#define MIN(a,b) ((a) < (b) ? (a) : (b))
-#define MAX(a,b) ((a) > (b) ? (a) : (b))
+#ifndef MIN
+  #define MIN(a,b) ((a) < (b) ? (a) : (b))
+  #define MAX(a,b) ((a) > (b) ? (a) : (b))
+#endif
 
-#define SAVESTATE_VERSION       0x00010000
+#ifdef EZFLASH_OMEGA
+  // States contain the user/system SP and LR (as fiq_regs). Older ones do not.
+  #define SAVESTATE_VERSION     0x00010001
+#else
+  #define SAVESTATE_VERSION     0x00010000
+#endif
 
 // ASM functions and varibles:
 extern unsigned has_rtc_support;
@@ -46,6 +56,9 @@ extern uint32_t menu_anim_speed;
 extern uint16_t ingame_menu_palette[8];
 extern uint32_t savefile_backups;                // Num of save backups to create
 extern uint32_t scratch_base, scratch_size;      // Space to write snapshots (in memory)
+#ifdef EZFLASH_OMEGA
+extern uint32_t omega_game_delta;                // Window address to game address
+#endif
 extern uint32_t spill_addr;                      // Spill buffer that gets reloaded on IGM exit
 extern char savefile_pattern[256];
 extern char savestate_pattern[256];
@@ -597,22 +610,38 @@ void draw_popup(uint8_t *fb) {
   selbarpos = NOSELBAR;   // Disable bar to ensure we do not overdraw
 }
 
+// The Omega writes saves to the SD card on its own.
+#ifdef EZFLASH_OMEGA
+  #define MAIN_OPTS   5
+#else
+  #define MAIN_OPTS   6
+#endif
+
 void draw_main_menu(uint8_t *fb, unsigned framen) {
   bool havess = num_mem_savestates || num_dsk_savestates;
   draw_text(msgs[ingame_menu_lang][IMENU_MAIN0_BACK_GAME],  fb, 24, 36 + 19*0, HI_COLOR);
   draw_text(msgs[ingame_menu_lang][IMENU_MAIN1_RESET],      fb, 24, 36 + 19*1, HI_COLOR);
+  #ifndef EZFLASH_OMEGA
   draw_text(msgs[ingame_menu_lang][IMENU_MAIN2_FLUSH_SAVE], fb, 24, 36 + 19*2, !savefile_pattern[0] ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN3_SSTATE],     fb, 24, 36 + 19*3, !havess ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN4_RTC],        fb, 24, 36 + 19*4, !has_rtc_support ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN5_CHEATS],     fb, 24, 36 + 19*5, !cheat_base_addr ? SH_COLOR : HI_COLOR);
+  #endif
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN3_SSTATE],     fb, 24, 36 + 19*(MAIN_OPTS-3), !havess ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN4_RTC],        fb, 24, 36 + 19*(MAIN_OPTS-2), !has_rtc_support ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN5_CHEATS],     fb, 24, 36 + 19*(MAIN_OPTS-1), !cheat_base_addr ? SH_COLOR : HI_COLOR);
 
   selbarpos = 36 + 19*copt;
 }
 
+// Saving is done by the cart in the Omega, so there is no "skip saving" option.
+#ifdef EZFLASH_OMEGA
+  #define RESET_OPTS   2
+#else
+  #define RESET_OPTS   3
+#endif
+
 void draw_reset_menu(uint8_t *fb, unsigned framen) {
-  for (unsigned i = 0; i <= IMENU_RST2_DEVSKIP - IMENU_RST0_GAME; i++)
+  for (unsigned i = 0; i < RESET_OPTS; i++)
     draw_text(msgs[ingame_menu_lang][IMENU_RST0_GAME + i],  fb, 24, 36 + 19*i, HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_GOBACK], fb, 24, 93, HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_GOBACK], fb, 24, 36 + 19*RESET_OPTS, HI_COLOR);
 
   selbarpos = 36 + 19*copt;
 }
@@ -697,7 +726,12 @@ bool update_cheat_table() {
     t_cheathdr *e = (t_cheathdr*)(((uint8_t*)cheat_base_addr) + off);
     off += sizeof(t_cheathdr) + e->slen * 4 + e->codelen * 8;
     if (e->enabled) {
+      #ifdef EZFLASH_OMEGA
+      // Cheats run with the game mapped.
+      *tptr++ = (uintptr_t)&e->data[e->slen * 4] + omega_game_delta;
+      #else
       *tptr++ = (uintptr_t)&e->data[e->slen * 4];
+      #endif
       numenabled++;
     }
   }
@@ -771,6 +805,23 @@ typedef void(*menu_key_fn)(uint16_t keyp);
 typedef bool(*menu_action_fn)();
 typedef unsigned (*menu_getoptcnt_fn)();
 
+#ifdef EZFLASH_OMEGA
+void clear_and_reset();
+
+void reset_game() {
+  ez_set_psram_window(0);
+  ez_set_rompage(EZ_PAGE_PSRAM);
+  clear_and_reset();
+}
+
+void reset_fw() {
+  // Goes to whatever kernel is installed in the cart.
+  ez_set_psram_window(0);
+  ez_set_rompage(EZ_PAGE_KERNEL);
+  clear_and_reset();
+}
+#endif
+
 bool action_resume_game() {
   return true;
 }
@@ -784,11 +835,13 @@ bool action_reset_fw() {
   return false;
 }
 bool action_reset_fw_nosave() {
+  #ifndef EZFLASH_OMEGA
   // Skip saving on reboot!
   if (program_sram_dump(NULL, 0))
     reset_fw();    // Go ahead and reboot to flash.
 
   popup.msg = msgs[ingame_menu_lang][IMENU_MSG_SAVEC];
+  #endif
   return false;
 }
 
@@ -1074,7 +1127,9 @@ bool action_write_rtc() {
 const menu_action_fn mainacts[] = {
   action_resume_game,
   action_reset_menu,
+  #ifndef EZFLASH_OMEGA
   action_save_menu,
+  #endif
   action_sstate_menu,
   action_rtc_menu,
   action_cheats_menu,
@@ -1082,7 +1137,9 @@ const menu_action_fn mainacts[] = {
 const menu_action_fn resetacts[] = {
   action_reset_game,
   action_reset_fw,
+  #ifndef EZFLASH_OMEGA
   action_reset_fw_nosave,
+  #endif
   action_menu_back,
 };
 const menu_action_fn saveacts[] = {
@@ -1124,8 +1181,8 @@ typedef struct {
 } t_menu_def;
 
 const t_menu_def menudata [] = {
-  { draw_main_menu,   mainacts,   NULL,   6, NULL,  true },
-  { draw_reset_menu,  resetacts,  NULL,   4, NULL,  true },
+  { draw_main_menu,   mainacts,   NULL,   MAIN_OPTS, NULL,  true },
+  { draw_reset_menu,  resetacts,  NULL,   RESET_OPTS + 1, NULL,  true },
   { draw_save_menu,   saveacts,   NULL,   4, NULL,  true },
   { draw_states_menu, statesacts, sstkey, 3, NULL,  true },
   { draw_rtc_menu,    rtcacts,    rtckey, 7, NULL, false },

@@ -58,6 +58,10 @@ typedef struct {
   uint32_t savefile_backups;           // Backup count
   char savefile_pattern[256];          // File name (without the .sav) pattern
   char statefile_pattern[256];         // File name (without the .X.state) pattern
+#ifdef EZFLASH_OMEGA
+  uint32_t omega_window;               // PSRAM window register value
+  uint32_t omega_game_delta;           // Game address - window address
+#endif
 } t_igmenu;
 
 // Built-in assets
@@ -93,6 +97,8 @@ typedef struct {
   uint8_t low_ewram[EWRAM_SPILL_SIZE];
 
 } t_spilled_region;
+
+#define SAVESTATE_SLOT_SIZE      (388 * 1024)     // In-memory savestates
 
 #define SIGNATURE_A          0x45505553     // SUPERFWSNAP
 #define SIGNATURE_B          0x53574652

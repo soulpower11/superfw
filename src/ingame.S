@@ -128,8 +128,58 @@ savefile_backups:      .word 0x0    // Fill the number of backups to preserve.
 savefile_pattern:      .fill 256, 1, 0          // File name pattern (NULL terminated)
 savestate_pattern:     .fill 256, 1, 0          // File name pattern (NULL terminated)
 
+#ifdef EZFLASH_OMEGA
+// Filled by the loader, must match t_igmenu.
+.globl omega_game_delta
+omega_window:          .word 0x0    // PSRAM window (register value) where we live
+omega_game_delta:      .word 0x0    // Add it to window addresses to get game addresses
+#endif
+
+
+#ifdef EZFLASH_OMEGA
+
+// PSRAM is read-only when the game is mapped. The kernel mapping has a writable
+// window at 0x08800000, so we switch mappings on entry and exit. That must be
+// done from RAM, so we run this small routine from the (IRQ) stack.
+#define OMEGA_STUB_SIZE    64
+
+omega_switch_stub:          // Writes two cart registers and jumps to LR
+1:
+  strh r1, [r0]             // 0x09FE0000 = 0xD200
+  mov  ip, $0x08000000
+  strh r2, [ip]             // 0x08000000 = 0x1500
+  strh r1, [ip, r3]!        // 0x08020000 = 0xD200
+  strh r2, [ip, r3]!        // 0x08040000 = 0x1500
+  strh r5, [r4]             // Actual register write
+  sub  ip, r0, $0x20000
+  strh r2, [ip]             // 0x09FC0000 = 0x1500
+  cmp  r4, r6
+  movne r4, r6
+  movne r5, r7
+  bne  1b
+  mov  pc, lr
+  .fill 3, 4, 0             // Pad to OMEGA_STUB_SIZE
+
+omega_enter_regs:           // r0-r5: kernel mapping goes first
+  .word 0x09FE0000, 0xD200, 0x1500, 0x20000
+  .word 0x09880000, 0x8002
+omega_exit_regs:            // r0-r7: window zero first, then the game mapping
+  .word 0x09FE0000, 0xD200, 0x1500, 0x20000
+  .word 0x09860000, 0x0000, 0x09880000, 0x0200
+
+// Copies the stub to the stack, clobbers r0-r7 and ip.
+.macro push_omega_stub
+  adrl ip, (omega_switch_stub + 32)
+  ldmia ip, {r0-r7}
+  push {r0-r7}
+  adrl ip, omega_switch_stub
+  ldmia ip, {r0-r7}
+  push {r0-r7}
+.endm
+#endif
 
 // Necessary handlers for the SC driver
+#ifndef EZFLASH_OMEGA
 def_function(sc_issdhc):
   ldr r0, drv_issdhc
   bx lr
@@ -137,9 +187,13 @@ def_function(sc_issdhc):
 def_function(sc_rca):
   ldr r0, drv_rca
   bx lr
+#endif
 
 // Misc fw routines:
 set_cpld_mode:  // (r0: mode)
+  #ifdef EZFLASH_OMEGA
+  bx lr                     // Everything is accessible in the menu.
+  #endif
   mov r1, $0x0A000000
   ldr r2, =$0xA55A
   strh r2, [r1, #-2]
@@ -225,11 +279,33 @@ ingame_menu_entrypoint_cheats:
   // Enter menu mode!
 ingame_menu_entry:
 
+  #ifdef EZFLASH_OMEGA
+  // Use slow cart timings while in the menu (r0 is 0x04000000).
+  ldr r1, [r0, #REG_WAITCNT]
+  str r0, [r0, #REG_WAITCNT]
+  push {r1, r4-r7, lr}
+
+  push_omega_stub
+  adrl ip, omega_enter_regs
+  ldmia ip, {r0-r5}
+  ldr r6, =0x09860000
+  ldr r7, omega_window
+  adr lr, omega_mapped               // Calculate the address in the window
+  ldr ip, omega_game_delta
+  sub lr, lr, ip
+  mov pc, sp                         // Execute the stub
+
+omega_mapped:
+  add sp, $OMEGA_STUB_SIZE
+  pop {r1, r4-r7, lr}
+  str r1, saved_waitcnt
+  #else
   // Enable writing to SDRAM, since we store/spill data here!
   mov r0, $0x5
   mov r1, $0x0A000000; ldr r2, =$0xA55A
   strh r2, [r1, #-2]; strh r2, [r1, #-2]
   strh r0, [r1, #-2]; strh r0, [r1, #-2]
+  #endif
 
   // Calculate the sob_addr (payload base address)
   9: mov r0, pc;
@@ -308,7 +384,18 @@ ingame_menu_entry:
   stmia r1!, {r2}
 
   save_moderegs(0x12)                    // IRQ mode
+  #ifdef EZFLASH_OMEGA
+  // Save the user/system SP and LR instead of the FIQ ones (GBA has no FIQs).
+  // They are needed by savestates, the game's stack depth might differ on load.
+  mov r0, $(0xC0 | 0x1F)
+  msr cpsr_c, r0
+  mov r4, sp
+  mov r5, lr
+  mov r6, $0                             // There is no SPSR in this mode.
+  stmia r1!, {r4, r5, r6}
+  #else
   save_moderegs(0x11)                    // FIQ mode.
+  #endif
   save_moderegs(0x13)                    // supervisor mode.
   save_moderegs(0x17)                    // abort mode.
   save_moderegs(0x1B)                    // undefined mode.
@@ -416,6 +503,11 @@ ingame_menu_entry:
   adreq r0, ingame_menu_entrypoint_nocheats
   adrne r0, ingame_menu_entrypoint_cheats
 
+  #ifdef EZFLASH_OMEGA
+  ldr r2, omega_game_delta
+  add r0, r0, r2                    // The hook runs with the game mapped
+  #endif
+
   ldr r2, running_on_nor
   cmp r2, $0
   beq 1f
@@ -432,12 +524,32 @@ ingame_menu_entry:
 1:
   str r0, [r1, #-4]
 
+  #ifdef EZFLASH_OMEGA
+  // Everything has been written, map the game again (PSRAM is read-only then)
+  // and continue from there. IWRAM is already restored, so use the IRQ stack.
+  ldr r1, spill_addr
+  ldr sp, [r1, #(8 + 8 + 16 + 4 + 4*13)]
+  push_omega_stub
+  adrl ip, omega_exit_regs
+  ldmia ip, {r0-r7}
+  adr lr, omega_game_mapped
+  ldr ip, omega_game_delta
+  add lr, lr, ip
+  mov pc, sp                         // Execute the stub
+
+omega_game_mapped:
+  ldr r1, spill_addr
+  ldr r2, omega_game_delta
+  add r1, r1, r2
+  #else
   // Make the SDRAM read-only again!
   mov r0, $0x1       // SD-RAM, Readonly mode, no SD and Bank0
   bl set_cpld_mode
 
-  // Restore timer control regs (to r11-r14)
   ldr r1, spill_addr
+  #endif
+
+  // Restore timer control regs (to r11-r14)
   ldrh r11, [r1], #2
   ldrh r12, [r1], #2
   ldrh r13, [r1], #2
@@ -482,7 +594,14 @@ ingame_menu_entry:
     msr spsr, r3;
 
   reload_regs(0x12, 0);              // IRQ mode
+  #ifdef EZFLASH_OMEGA
+  mov r0, $(0xC0 | 0x1F)             // User/system mode (see above)
+  msr cpsr_c, r0
+  ldr sp, [r1, #(64 + 4 + 12 + 0)]
+  ldr lr, [r1, #(64 + 4 + 12 + 4)]
+  #else
   reload_regs(0x11, 1);              // FIQ mode
+  #endif
   reload_regs(0x13, 2);              // supervisor mode
   reload_part_regs(0x17, 3);         // abort mode
   reload_part_regs(0x1B, 4);         // undefined mode
@@ -506,8 +625,17 @@ ingame_menu_entry:
   // Resume timers (re-enable them if they were enabled essentially)
   strh r11, [r3, #0]
   strh r12, [r3, #(REG_TM1CNT-REG_TM0CNT)]
+  #ifdef EZFLASH_OMEGA
+  // r13 and r14 were overwritten above (with the IRQ mode regs), read them again.
+  // At this point r1 points to cpu_regs, 36 bytes after the timer regs.
+  ldrh r0, [r1, #-32]
+  strh r0, [r3, #(REG_TM2CNT-REG_TM0CNT)]
+  ldrh r0, [r1, #-30]
+  strh r0, [r3, #(REG_TM3CNT-REG_TM0CNT)]
+  #else
   strh r13, [r3, #(REG_TM2CNT-REG_TM0CNT)]
   strh r14, [r3, #(REG_TM3CNT-REG_TM0CNT)]
+  #endif
   // Re-enable DMA as well
   strh r6, [r2, #REG_DMA0CNT_H]
   strh r7, [r2, #REG_DMA1CNT_H]
@@ -523,6 +651,12 @@ ingame_menu_entry:
   stmia sp, {r4-r9}      // Overwrite the BIOS stack (r0-r3, r12, r14}
 
   ldmia r1!, {r4-r11}    // Load save registers (r4-r11)
+
+  #ifdef EZFLASH_OMEGA
+  ldr r1, saved_waitcnt              // Restore the game's cart timings
+  str r1, [r2, #REG_WAITCNT]
+  mov r0, r2                         // IRQ handlers are called with this value
+  #endif
 
   // Check whether we are running from SDRAM or NOR
   ldr r1, running_on_nor
@@ -666,6 +800,7 @@ def_function(get_undef_sp):
   bx lr
 
 // Reset routines
+#ifndef EZFLASH_OMEGA
 def_function(reset_game):
   ldr r0, running_on_nor
   cmp r0, $0
@@ -684,6 +819,7 @@ def_function(reset_fw):
   mov r0, $0x0               // FW mapped, read-only mode
   bl set_cpld_mode
   b clear_and_reset
+#endif
 
 // Clears a buffer (4 byte aligned) in blocks of 256 bytes
 def_function(fast_mem_clr_256):
