@@ -116,7 +116,8 @@ enum {
 
 #ifdef EZFLASH_OMEGA
 enum {
-  ToolsBatteryTest = 0,       // It's actually the clock battery test
+  ToolsClockSet = 0,
+  ToolsBatteryTest,           // It's actually the clock battery test
   ToolsSDBench,
   ToolsFlashBak,
   ToolsFlashClr,
@@ -1831,6 +1832,11 @@ void render_popupq(volatile uint8_t *frame, unsigned fcnt) {
 void render_rtcpop(volatile uint8_t *frame) {
   draw_box_outline(frame, 2, 240-2, 18, 158, FG_COLOR);
 
+  #ifdef EZFLASH_OMEGA
+  if (smenu.menu_tab == MENUTAB_TOOLS)
+    draw_central_text("Cart clock", frame, SCREEN_WIDTH/2, 32);
+  else
+  #endif
   draw_central_text(msgs[lang_id][MSG_DEF_RTCVAL], frame, SCREEN_WIDTH/2, 32);
 
   const t_dec_date *v = &spop.rtcpop.val;
@@ -2137,7 +2143,8 @@ void render_info(volatile uint8_t *frame) {
 void render_tools(volatile uint8_t *frame) {
   for (unsigned i = 0; i < ToolsMAX; i++)
     #ifdef EZFLASH_OMEGA
-    draw_text_ovf(i == ToolsBatteryTest ? "Clock battery test" :
+    draw_text_ovf(i == ToolsClockSet    ? "Set the clock" :
+                  i == ToolsBatteryTest ? "Clock battery test" :
                   i == ToolsSDBench     ? msgs[lang_id][MSG_TOOLS3_BENCH] :
                   i == ToolsFlashBak    ? "Kernel backup" :
                                           "Erase NOR games", frame, 22, 26 + 22 * i, 144);
@@ -2183,6 +2190,25 @@ static const struct {
   #endif
 };
 
+#ifdef EZFLASH_OMEGA
+// Displays the time in the top bar, unless the clock does not work.
+static void render_clock(volatile uint8_t *frame, unsigned fcnt) {
+  static char text[6];
+  static unsigned timer = 0;
+  if (timer > fcnt)
+    timer -= fcnt;
+  else {
+    timer = 60;
+    t_dec_date d;
+    if (!ez_clock_read(&d))
+      text[0] = 0;
+    else
+      npf_snprintf(text, sizeof(text), "%02d:%02d", d.hour, d.min);
+  }
+  draw_central_text(text, frame, 150, 1);
+}
+#endif
+
 // Renders the menu. Arg0 represents the frame count difference with the
 // previous rendered frame (for animations and similar stuff).
 void menu_render(unsigned fcnt) {
@@ -2199,6 +2225,10 @@ void menu_render(unsigned fcnt) {
       render_icon((i - mintab)*16, 0, i + ICON_RECENT);
     else
       render_icon_trans((i - mintab)*16, 0, i + ICON_RECENT);
+
+  #ifdef EZFLASH_OMEGA
+  render_clock(frame, fcnt);
+  #endif
 
   // Render the main area
   dma_memset16(&frame[16*SCREEN_WIDTH], dup8(BG_COLOR), SCREEN_WIDTH*(SCREEN_HEIGHT-16) / 2);
@@ -3321,6 +3351,12 @@ static void ez_clock_popup(bool check) {
 }
 #endif
 
+#ifdef EZFLASH_OMEGA
+static void accept_cart_clock() {
+  spop.alert_msg = ez_clock_set(&spop.rtcpop.val) ? "The clock is set!" : "Could not set the clock!";
+}
+#endif
+
 static void keypress_menu_tools(unsigned newkeys) {
   if (newkeys & KEY_BUTTUP)
     smenu.tools.selector = MAX(0, smenu.tools.selector - 1);
@@ -3328,6 +3364,13 @@ static void keypress_menu_tools(unsigned newkeys) {
     smenu.tools.selector = MIN(ToolsMAX - 1, smenu.tools.selector + 1);
 
   #ifdef EZFLASH_OMEGA
+  if ((newkeys & KEY_BUTTA) && smenu.tools.selector == ToolsClockSet) {
+    if (!ez_clock_read(&spop.rtcpop.val))
+      timestamp2date(rtcvalue_default, &spop.rtcpop.val);
+    spop.rtcpop.val.sec = 0;
+    spop.rtcpop.callback = accept_cart_clock;
+    return;
+  }
   if ((newkeys & KEY_BUTTA) && smenu.tools.selector == ToolsBatteryTest) {
     ez_clock_popup(true);
     return;

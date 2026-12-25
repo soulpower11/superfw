@@ -24,6 +24,7 @@
 #include "common.h"
 #include "emu.h"
 #include "patchengine.h"
+#include "util.h"
 #include "ezomega_regs.h"
 
 void ez_set_rompage(uint16_t page);
@@ -39,6 +40,9 @@ bool ez_send_table_and_load(const uint32_t *table, uint32_t size, progress_fn pr
 // Writes data to any PSRAM offset. Buffer and size must be 16 bit aligned.
 void ez_psram_write(uint32_t offset, const void *src, unsigned size);
 
+// The cart's clock. Reading fails if there's no valid date and time.
+bool ez_clock_read(t_dec_date *d);
+bool ez_clock_set(const t_dec_date *d);
 // Checks the clock and its battery, returns a message for the user.
 const char *ez_clock_check();
 

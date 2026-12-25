@@ -16,8 +16,8 @@
  * <http://www.gnu.org/licenses/>.
  */
 
-// Checks whether the cart's clock keeps running while powered off, that is,
-// whether its battery is OK. We store the clock value on the SD card and compare
+// Cart clock: reads it, sets it and checks whether it keeps running while
+// powered off, that is, whether its battery is OK. We store the clock value on the SD card and compare
 // it in later checks: when the battery is empty the clock restarts.
 
 #include <string.h>
@@ -42,12 +42,25 @@
 #define PIN_SIO           2
 #define PIN_CS            4
 
-#define CMD_READ_DATETIME 0x65
+#define CMD_WRITE_STATUS   0x62
+#define CMD_WRITE_DATETIME 0x64
+#define CMD_READ_DATETIME  0x65
+
+#define STATUS_24H         0x40
 
 static void rtc_send_cmd(uint8_t cmd) {
   for (int i = 7; i >= 0; i--) {
     const uint16_t b = PIN_CS | ((cmd >> i) & 1 ? PIN_SIO : 0);
     // Repeated writes are just delays.
+    GPIO_DATA = b; GPIO_DATA = b; GPIO_DATA = b;
+    GPIO_DATA = b | PIN_SCK;
+    GPIO_DATA = b | PIN_SCK;
+  }
+}
+
+static void rtc_send(uint8_t data) {
+  for (unsigned i = 0; i < 8; i++) {
+    const uint16_t b = PIN_CS | ((data >> i) & 1 ? PIN_SIO : 0);
     GPIO_DATA = b; GPIO_DATA = b; GPIO_DATA = b;
     GPIO_DATA = b | PIN_SCK;
     GPIO_DATA = b | PIN_SCK;
@@ -70,10 +83,8 @@ static bool from_bcd(uint8_t v, unsigned minv, unsigned maxv, unsigned *out) {
   return (v & 0xF) < 10 && *out >= minv && *out <= maxv;
 }
 
-// Returns false if there's no valid date and time in there.
-static bool rtc_read(t_dec_date *d) {
-  uint8_t raw[7];
-
+// Sends a command and then reads or writes some data
+static void rtc_transfer(uint8_t cmd, uint8_t *data, unsigned size) {
   const uint16_t ime = REG_IME;
   REG_IME = 0;
   ez_set_rtc(1);
@@ -82,13 +93,24 @@ static bool rtc_read(t_dec_date *d) {
   GPIO_DIR = PIN_SCK | PIN_SIO | PIN_CS;
   GPIO_DATA = PIN_SCK;
   GPIO_DATA = PIN_SCK | PIN_CS;
-  rtc_send_cmd(CMD_READ_DATETIME);
-  GPIO_DIR = PIN_SCK | PIN_CS;
-  for (unsigned i = 0; i < sizeof(raw); i++)
-    raw[i] = rtc_recv();
+  rtc_send_cmd(cmd);
+  if (cmd & 1)
+    GPIO_DIR = PIN_SCK | PIN_CS;
+  for (unsigned i = 0; i < size; i++) {
+    if (cmd & 1)
+      data[i] = rtc_recv();
+    else
+      rtc_send(data[i]);
+  }
   GPIO_DATA = PIN_SCK;           // Release the chip
   GPIO_ENABLE = 0;
   REG_IME = ime;
+}
+
+// Returns false if there's no valid date and time in there.
+bool ez_clock_read(t_dec_date *d) {
+  uint8_t raw[7];
+  rtc_transfer(CMD_READ_DATETIME, raw, sizeof(raw));
 
   unsigned year, month, day, hour, min, sec;
   if (!from_bcd(raw[0], 0, 99, &year) || !from_bcd(raw[1] & 0x1F, 1, 12, &month) ||
@@ -100,12 +122,41 @@ static bool rtc_read(t_dec_date *d) {
   return true;
 }
 
+static uint8_t to_bcd(unsigned v) {
+  return ((v / 10) << 4) | (v % 10);
+}
+
+// Sets the date and time, checks that the clock got it right.
+bool ez_clock_set(const t_dec_date *d) {
+  // The last check is not valid anymore, the clock might go back in time.
+  f_unlink(CLOCK_FILEPATH);
+
+  const uint32_t ts = date2timestamp(d);
+  for (unsigned i = 0; i < 2; i++) {
+    uint8_t raw[7] = {
+      to_bcd(d->year), to_bcd(d->month), to_bcd(d->day),
+      (ts / (24*3600) + 6) % 7,              // Starts on Sunday, 2000/01/01 was Saturday
+      to_bcd(d->hour), to_bcd(d->min), to_bcd(d->sec)
+    };
+    rtc_transfer(CMD_WRITE_DATETIME, raw, sizeof(raw));
+
+    t_dec_date now;
+    if (ez_clock_read(&now) && date2timestamp(&now) - ts <= 2)
+      return true;
+
+    // It might be using the 12 hour format, for instance if the battery was empty.
+    uint8_t status = STATUS_24H;
+    rtc_transfer(CMD_WRITE_STATUS, &status, sizeof(status));
+  }
+  return false;
+}
+
 const char *ez_clock_check() {
   static char msg[160];
   t_dec_date d1, d2;
-  bool ok = rtc_read(&d1);
+  bool ok = ez_clock_read(&d1);
   wait_ms(1500);
-  ok = rtc_read(&d2) && ok;
+  ok = ez_clock_read(&d2) && ok;
   if (!ok)
     return "The clock is not responding. The battery is probably empty.";
 

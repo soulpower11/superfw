@@ -43,6 +43,8 @@ How it differs from the Supercard version
    Some sectors are checked afterwards, and the slow path is used if that fails.
    The in-game menu is saved to the SD card first, and restored if anything damages it.
  - RTC: the clock in the cart is used by default. The emulated clock is optional.
+   The time is displayed in the top bar, use Tools > Set the clock to change it. If the
+   battery is empty the clock restarts every time the console is powered off.
  - NOR games live in a separate 64MiB chip, never in the kernel chip.
  - Fire Emblem, Classic NES and a few others use patches from EZ-Flash's kernel.
 
@@ -78,7 +80,7 @@ Source files
  - `src/ezomega_loader.c`: saves, ROM loading and launching.
  - `src/ezomega_nor.c`: game NOR and kernel backup.
  - `src/ezomega_trampoline.S`: in-game menu entry for games that cannot see the menu.
- - `src/ezomega_rtc.c`: clock battery test.
+ - `src/ezomega_rtc.c`: cart clock and battery test.
  - `src/ezomega_font.c`: reduced font for the in-game menu.
  - `src/ezomega_special.c`: patches for specific games.
  - `src/ezomega_saves.h` and `src/ezomega_special_data.h`: generated from EZ-Flash's
