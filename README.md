@@ -12,6 +12,9 @@ are impossible or very complex to implement.
 
 Find the website and documentation at https://superfw.davidgf.net/
 
+This fork adds experimental support for the original EZ-Flash Omega, check
+[docs/ezflash-omega.md](docs/ezflash-omega.md).
+
 
 Installation
 ------------

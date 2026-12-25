@@ -1,0 +1,71 @@
+EZ-Flash Omega port
+===================
+
+Unofficial port of SuperFW to the original EZ-Flash Omega (not the Definitive
+Edition). Experimental: keep backups of your SD card and of your kernel.
+
+Building
+--------
+
+    make clean
+    make BOARD=ezomega COMPRESSION_RATIO=10
+
+This produces `superfw.gba`. A GCC 13.2 bug requires `-fno-ipa-ra`, the Makefile
+adds it for this board.
+
+Running
+-------
+
+Launch `superfw.gba` as a regular game from the EZ-Flash kernel.
+
+It can also replace the kernel, although this has not been tried on a real cart
+yet. Rename it to `ezkernel.bin`, place it in the root of the SD card and hold R
+while powering the console on. To go back do the same with the official kernel.
+Before trying, check that reinstalling the official kernel works on your cart, and
+use Tools > Kernel backup to get a copy of the current one.
+
+How it differs from the Supercard version
+-----------------------------------------
+
+ - Saves: the cart emulates the original save chips and writes to the SD card on
+   its own, so save patches (and DirectSave) are not used. The save file must be
+   contiguous, it is recreated otherwise (keeping the old one as a backup).
+ - WAITCNT patches are not needed.
+ - ROM loading: the cart copies the ROM from the SD card, given a list of sectors.
+   Some sectors are checked afterwards, and the slow path is used if that fails.
+ - RTC: the clock in the cart is used by default. The emulated clock is optional.
+ - NOR games live in a separate 64MiB chip, never in the kernel chip.
+ - Fire Emblem, Classic NES and a few others use patches from EZ-Flash's kernel.
+
+Hardware notes
+--------------
+
+ - Kernel mapping (page 0x8002): kernel NOR at 0x08000000, a writable 8MiB PSRAM
+   window at 0x08800000 and game NOR at 0x09000000.
+ - Game mapping (page 0x200): 32MiB of PSRAM, read-only. The in-game menu switches
+   to the kernel mapping (from RAM) and back.
+ - DMA between two cart addresses does not work, data must go through RAM.
+ - Games up to 16MiB with EEPROM have it mapped over the whole upper 16MiB, nothing
+   else can be placed there.
+ - Never write to the save memory pages used by EZ-Flash's save states (0x40-0xAF)
+   without a file map for them, the cart would write them somewhere in the SD card.
+
+Known limitations
+-----------------
+
+ - No in-game menu for NOR games nor for 16MiB games with EEPROM.
+ - Some 32MiB games do not have enough free space for the in-game menu.
+ - Games written to NOR by EZ-Flash's kernel cannot be used, they must be erased.
+
+Source files
+------------
+
+ - `src/ezomega_driver.c`: cart registers and SD card access.
+ - `src/ezomega_loader.c`: saves, ROM loading and launching.
+ - `src/ezomega_nor.c`: game NOR and kernel backup.
+ - `src/ezomega_rtc.c`: clock battery test.
+ - `src/ezomega_font.c`: reduced font for the in-game menu.
+ - `src/ezomega_special.c`: patches for specific games.
+ - `src/ezomega_saves.h` and `src/ezomega_special_data.h`: generated from EZ-Flash's
+   [omega-kernel](https://github.com/ez-flash/omega-kernel) (Apache-2.0) using
+   `tools/gen-omega-saves.py` and `tools/gen-omega-patches.py`.
