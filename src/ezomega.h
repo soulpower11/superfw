@@ -93,5 +93,9 @@ unsigned ez_launch_emu(
   const char *fn, uint32_t fs, const t_emu_loader *ldinfo,
   const char *savefn, progress_fn progress);
 
+// Boot diagnostics
+extern bool boot_safemode;
+void boot_stage(const char *msg);
+
 #endif
 

@@ -2249,11 +2249,24 @@ void menu_init(int sram_testres) {
 
   // Reset the file browser as well.
   strcpy(smenu.browser.cpath, "/");
+  #ifdef EZFLASH_OMEGA
+  boot_stage("Reading SD card ...");
+  browser_reload();
+  if (!boot_safemode) {
+    boot_stage("Reading NOR games ...");
+    flashbrowser_reload();
+    boot_stage("Reading recent games ...");
+    recent_reload();
+  }
+  else    // No free space is reported either, so NOR games cannot be overwritten.
+    memset(&sdr_state->nordata, 0, sizeof(sdr_state->nordata));
+  #else
   browser_reload();
   flashbrowser_reload();
 
   // Load recent ROMs (we could disable this for speed)
   recent_reload();
+  #endif
 
   reload_theme(menu_theme);
 

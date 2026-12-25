@@ -119,6 +119,17 @@ void check_pending_saves() {
 
 volatile unsigned frame_count = 0;
 
+#ifdef EZFLASH_OMEGA
+bool boot_safemode = false;
+
+// Displays what we are doing, so it is possible to tell where it hangs (if it does). The
+// screen is white, only the first color is not.
+void boot_stage(const char *msg) {
+  dma_memset16(&MEM_VRAM_U8[(SCREEN_HEIGHT - 32) * SCREEN_WIDTH], 0xFFFF, SCREEN_WIDTH * 16 / 2);
+  draw_text_idx8_bus16(msg, (uint8_t*)&MEM_VRAM_U8[(SCREEN_HEIGHT - 32) * SCREEN_WIDTH + 16], SCREEN_WIDTH, 0);
+}
+#endif
+
 void irq_handler_fn() {
   // Clear all IRQs just in case
   REG_IF = 0xFFFF;
@@ -161,7 +172,11 @@ static int main_gba() {
   int sram_tres = check_peding_sram_test();
   #endif
 
-  // Load settings files
+  // Load settings files (hold select while booting to ignore them).
+  #ifdef EZFLASH_OMEGA
+  boot_safemode = !(REG_KEYINPUT & KEY_BUTTSEL);
+  if (!boot_safemode)
+  #endif
   load_settings();
 
   // Load patchdb info.

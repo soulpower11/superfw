@@ -16,7 +16,15 @@ adds it for this board.
 Running
 -------
 
-Launch `superfw.gba` as a regular game from the EZ-Flash kernel.
+Launch `superfw.gba` as a regular game from the EZ-Flash kernel, using "Clean boot".
+
+Do not use the addon boot. The EZ-Flash kernel caches its patches in `/PATCH` using just
+the file name, so it would apply the ones for some previous version. Using a different
+name for every version is a good idea too.
+
+If it hangs while starting, the last message on the screen tells what it was doing. Hold
+SELECT while it starts to ignore the settings, the recent games and the NOR games.
+`/.superfw/omega.log` has some information about the games that were launched.
 
 It can also replace the kernel, although this has not been tried on a real cart
 yet. Rename it to `ezkernel.bin`, place it in the root of the SD card and hold R
@@ -33,6 +41,8 @@ How it differs from the Supercard version
  - WAITCNT patches are not needed.
  - ROM loading: the cart copies the ROM from the SD card, given a list of sectors.
    Some sectors are checked afterwards, and the slow path is used if that fails.
+   The cart can write past the end of the ROM, so the in-game menu is saved to the SD
+   card first, and restored afterwards.
  - RTC: the clock in the cart is used by default. The emulated clock is optional.
  - NOR games live in a separate 64MiB chip, never in the kernel chip.
  - Fire Emblem, Classic NES and a few others use patches from EZ-Flash's kernel.
