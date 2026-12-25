@@ -22,6 +22,7 @@
 #include "save.h"
 #include "util.h"
 #include "cheats.h"
+#include "compiler.h"
 #include "nanoprintf.h"
 #include "fonts/font_render.h"
 #include "autogen/menu_messages.h"
@@ -59,6 +60,10 @@ extern uint32_t scratch_base, scratch_size;      // Space to write snapshots (in
 #ifdef EZFLASH_OMEGA
 extern uint32_t omega_game_delta;                // Window address to game address
 extern uint32_t omega_game_page;                 // ROM page used by the game
+extern uint32_t omega_window;                    // PSRAM window (register value) for the menu
+extern uint32_t omega_tramp_handler;
+extern uint32_t omega_embed_offset, omega_embed_size;
+extern uint32_t omega_embed_start[], omega_embed_end[];
 #endif
 extern uint32_t spill_addr;                      // Spill buffer that gets reloaded on IGM exit
 extern char savefile_pattern[256];
@@ -766,6 +771,43 @@ bool update_cheat_table() {
   return numenabled > 0;
 }
 
+#ifdef EZFLASH_OMEGA
+// Copies the active cheats (and the code that runs them) to some unused part of the game,
+// returns the address of the IRQ handler or zero if it's not possible.
+NOINLINE
+static uint32_t embed_cheats() {
+  uint32_t buf[EZ_EMBED_MAXSIZE / 4];
+  const unsigned maxsize = MIN(omega_embed_size, sizeof(buf));
+  unsigned size = (uintptr_t)omega_embed_end - (uintptr_t)omega_embed_start;
+  if (size + 8 > maxsize)
+    return 0;
+  memcpy(buf, omega_embed_start, size);
+  buf[0] = omega_tramp_handler;
+
+  const uint8_t *p = (uint8_t*)cheat_base_addr;
+  const unsigned num_cheats = *(uint32_t*)p;
+  p += 4;
+  for (unsigned i = 0; i < num_cheats; i++) {
+    const t_cheathdr *e = (t_cheathdr*)p;
+    const unsigned csize = e->codelen * 8;
+    p = &e->data[e->slen * 4];
+    if (e->enabled) {
+      if (size + csize + 8 > maxsize)
+        return 0;
+      memcpy(&buf[size / 4], p, csize);
+      size += csize;
+    }
+    p += csize;
+  }
+  buf[size / 4] = buf[size / 4 + 1] = 0xFFFFFFFF;
+  size += 8;
+
+  ez_psram_write(omega_embed_offset, buf, size);
+  ez_set_psram_window(omega_window >> 12);
+  return GBA_ROM_BASE + omega_embed_offset + 4;
+}
+#endif
+
 static void draw_icon(uint8_t *fb, unsigned iconn, unsigned x, unsigned y) {
   for (unsigned i = 0 ; i < 16; i++)
     memory_copy16((uint16_t*)&fb[x + (y + i) * SCREEN_WIDTH], (uint16_t*)&menu_icons[iconn][i][0], 8);
@@ -1457,5 +1499,13 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
 
   if (cheat_base_addr)
     *use_cheats_hook = update_cheat_table();
+  #ifdef EZFLASH_OMEGA
+  // Any other value is the address of the handler to use.
+  if (cheat_base_addr && *use_cheats_hook && omega_embed_size) {
+    const uint32_t handler = embed_cheats();
+    if (handler)
+      *use_cheats_hook = handler;
+  }
+  #endif
 }
 

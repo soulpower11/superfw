@@ -1455,17 +1455,31 @@ static void draw_central_text_ovf(const char *t, volatile uint8_t *frame, unsign
   }
 }
 
+// Returns the number of bytes for the next text line (skips any initial spaces)
+static unsigned next_text_line(const char **t, unsigned maxw) {
+  while (**t == ' ')
+    (*t)++;
+  unsigned outw;
+  // Some languages do not use spaces, break the text anywhere in that case.
+  return font_width_cap_space(*t, maxw, &outw) ?: font_width_cap(*t, maxw) ?: strlen(*t);
+}
+
+static unsigned count_text_lines(const char *t, unsigned maxw) {
+  unsigned ret = 0;
+  for (; *t; ret++) {
+    const unsigned len = next_text_line(&t, maxw);
+    t += len;
+  }
+  return ret;
+}
+
 static void draw_central_text_wrapped(const char *t, volatile uint8_t *frame, unsigned x, unsigned y, unsigned maxw) {
   while (*t) {
-    char tmp[128];
-    unsigned outw;
-    unsigned linechars = font_width_cap_space(t, maxw, &outw);
-    unsigned charcnt = linechars ?: utf8_strlen(t);
-    uint8_t *basept = (uint8_t*)&frame[y * SCREEN_WIDTH + x - outw / 2];
-
+    char tmp[256];
+    const unsigned charcnt = MIN(next_text_line(&t, maxw), sizeof(tmp) - 1);
     memcpy(tmp, t, charcnt);
     tmp[charcnt] = 0;
-    draw_text_idx8_bus16(tmp, basept, SCREEN_WIDTH, FT_COLOR);
+    draw_central_text(tmp, frame, x, y);
 
     t += charcnt;      // Advance text
     y += 16;           // Move down in the buffer
@@ -2183,7 +2197,7 @@ void render_info(volatile uint8_t *frame) {
   // Flashing info
   dma_memset16(&frame[138*SCREEN_WIDTH], dup8(FG_COLOR), SCREEN_WIDTH*22/2);
   #ifdef EZFLASH_OMEGA
-  #define FWUP_STATUS_MSG  "Hold R at power-on to install a kernel"
+  #define FWUP_STATUS_MSG  "Hold R at power-on to install"
   #else
   #define FWUP_STATUS_MSG  (enable_flashing ? msgs[lang_id][MSG_FWUP_ENABLED] : msgs[lang_id][MSG_FWUP_HOTKEY])
   #endif
@@ -2311,10 +2325,13 @@ void menu_render(unsigned fcnt) {
 
   // Render popup window. Use windowing to ensure the pop up is not covered by OBJs.
   if (spop.alert_msg) {
-    draw_box_full(frame, 15, 227, SCREEN_HEIGHT / 2 - 20, SCREEN_HEIGHT / 2 + 20, FG_COLOR, HI_COLOR);
-    draw_central_text(spop.alert_msg, frame, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 8);
+    // Make the box taller if the text needs several lines.
+    const unsigned maxw = 200, lines = count_text_lines(spop.alert_msg, maxw);
+    const unsigned halfh = 12 + 8 * MIN(MAX(lines, 1), 7);
+    draw_box_full(frame, 15, 227, SCREEN_HEIGHT / 2 - halfh, SCREEN_HEIGHT / 2 + halfh, FG_COLOR, HI_COLOR);
+    draw_central_text_wrapped(spop.alert_msg, frame, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 8 * lines, maxw);
     REG_WIN0H = 226 | (14 << 8);
-    REG_WIN0V = (SCREEN_HEIGHT / 2 + 20) | ((SCREEN_HEIGHT / 2 - 20) << 8);
+    REG_WIN0V = (SCREEN_HEIGHT / 2 + halfh) | ((SCREEN_HEIGHT / 2 - halfh) << 8);
   } else {
     REG_WIN0H = 0;
     REG_WIN0V = 0;
@@ -3404,7 +3421,7 @@ static void ez_clock_popup(bool check) {
 
 #ifdef EZFLASH_OMEGA
 static void accept_cart_clock() {
-  spop.alert_msg = ez_clock_set(&spop.rtcpop.val) ? "The clock is set!" : "Could not set the clock!";
+  spop.alert_msg = ez_clock_set(&spop.rtcpop.val);
 }
 #endif
 

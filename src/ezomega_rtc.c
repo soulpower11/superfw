@@ -42,11 +42,14 @@
 #define PIN_SIO           2
 #define PIN_CS            4
 
+#define CMD_RESET          0x60
 #define CMD_WRITE_STATUS   0x62
+#define CMD_READ_STATUS    0x63
 #define CMD_WRITE_DATETIME 0x64
 #define CMD_READ_DATETIME  0x65
 
 #define STATUS_24H         0x40
+#define STATUS_POWER       0x80     // Set if it ran out of power
 
 static void rtc_send_cmd(uint8_t cmd) {
   for (int i = 7; i >= 0; i--) {
@@ -150,29 +153,69 @@ static uint8_t to_bcd(unsigned v) {
   return ((v / 10) << 4) | (v % 10);
 }
 
-// Sets the date and time, checks that the clock got it right.
-bool ez_clock_set(const t_dec_date *d) {
+static bool is_same_time(uint32_t ts) {
+  t_dec_date now;
+  return ez_clock_read(&now) && date2timestamp(&now) - ts <= 2;
+}
+
+// Sets the date and time, checks that the clock got it right. Returns a message.
+const char *ez_clock_set(const t_dec_date *d) {
   // The last check is not valid anymore, the clock might go back in time.
   f_unlink(CLOCK_FILEPATH);
 
   const uint32_t ts = date2timestamp(d);
-  for (unsigned i = 0; i < 2; i++) {
-    uint8_t raw[7] = {
-      to_bcd(d->year), to_bcd(d->month), to_bcd(d->day),
-      (ts / (24*3600) + 6) % 7,              // Starts on Sunday, 2000/01/01 was Saturday
-      to_bcd(d->hour), to_bcd(d->min), to_bcd(d->sec)
-    };
+  uint8_t raw[7] = {
+    to_bcd(d->year), to_bcd(d->month), to_bcd(d->day),
+    (ts / (24*3600) + 6) % 7,              // Starts on Sunday, 2000/01/01 was Saturday
+    to_bcd(d->hour), to_bcd(d->min), to_bcd(d->sec)
+  };
+
+  // Keep some info, just in case it does not work.
+  uint8_t before[7], after[7], st[3] = {0};
+  rtc_transfer(CMD_READ_DATETIME, before, sizeof(before));
+  rtc_transfer(CMD_READ_STATUS, &st[0], 1);
+
+  bool ok = false;
+  unsigned tries = 0;
+  for (; tries < 4 && !ok; tries++) {
+    // The clock must be reset if it ran out of power (or uses the 12h format).
+    if (tries || (st[0] & (STATUS_POWER | STATUS_24H)) != STATUS_24H) {
+      uint8_t status = STATUS_24H;
+      rtc_transfer(CMD_RESET, NULL, 0);
+      wait_ms(10);
+      rtc_transfer(CMD_WRITE_STATUS, &status, sizeof(status));
+      rtc_transfer(CMD_READ_STATUS, &st[1], 1);
+    }
     rtc_transfer(CMD_WRITE_DATETIME, raw, sizeof(raw));
-
-    t_dec_date now;
-    if (ez_clock_read(&now) && date2timestamp(&now) - ts <= 2)
-      return true;
-
-    // It might be using the 12 hour format, for instance if the battery was empty.
-    uint8_t status = STATUS_24H;
-    rtc_transfer(CMD_WRITE_STATUS, &status, sizeof(status));
+    wait_ms(10);
+    ok = is_same_time(ts);
   }
-  return false;
+  rtc_transfer(CMD_READ_DATETIME, after, sizeof(after));
+
+  // Check that it's running
+  bool running = false;
+  if (ok) {
+    t_dec_date now;
+    wait_ms(1500);
+    running = ez_clock_read(&now) && date2timestamp(&now) != ts;
+  }
+  rtc_transfer(CMD_READ_STATUS, &st[2], 1);
+
+  char info[128];
+  npf_snprintf(info, sizeof(info), " set=%d,%d,%d st=%02x,%02x,%02x", ok, running, tries, st[0], st[1], st[2]);
+  for (unsigned i = 0; i < 3 * 7; i++)
+    npf_snprintf(&info[strlen(info)], 8, "%s%02x", i % 7 ? "" : " ", i < 7 ? before[i] : i < 14 ? raw[i - 7] : after[i - 14]);
+  strcat(info, "\n");
+  ez_log("clock", info);
+
+  if (running)
+    return "The clock is set!";
+  if (ok)
+    return "The clock is set, but it's stopped! The battery might be empty.";
+  for (unsigned i = 1; i < sizeof(after); i++)
+    if (after[i] != after[0])
+      return "Could not set the clock!";
+  return "The clock chip does not answer! The battery might be empty.";
 }
 
 const char *ez_clock_check() {

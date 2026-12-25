@@ -145,10 +145,16 @@ savestate_pattern:     .fill 256, 1, 0          // File name pattern (NULL termi
 // Filled by the loader, must match t_igmenu.
 .globl omega_game_delta
 .globl omega_game_page
+.globl omega_window
+.globl omega_tramp_handler
+.globl omega_embed_offset
+.globl omega_embed_size
 omega_window:          .word 0x0    // PSRAM window (register value) where we live
 omega_game_delta:      .word 0x0    // Add it to window addresses to get game addresses
 omega_game_page:       .word EZ_PAGE_PSRAM
 omega_tramp_handler:   .word 0x0    // Trampoline IRQ handler, if we use it
+omega_embed_offset:    .word 0x0    // Where to place the active cheats, if we use it
+omega_embed_size:      .word 0x0
 #endif
 
 
@@ -283,8 +289,8 @@ omega_remote_entry:
   pop {r1, r4-r7, lr}
   str r1, saved_waitcnt
   ldr r1, use_cheats_irq
-  cmp r1, $0
-  beq omega_entered                  // The trampoline has already checked the keys
+  cmp r1, $1
+  bne omega_entered                  // The trampoline has already checked the keys
 
   push {r5-r6, lr}
   bl cheat_process_arm
@@ -542,9 +548,10 @@ omega_entered:
   #ifdef EZFLASH_OMEGA
     // The game cannot see the menu, restore everything from here and use the trampoline.
     ldr r0, omega_tramp_handler
-    ldr r2, use_cheats_irq
-    cmp r2, $0
-    addne r0, r0, $(EZ_TRAMP_CHEATS_OFF - EZ_TRAMP_HANDLER_OFF)
+    ldr r2, use_cheats_irq            // Can be the address of the embedded handler too
+    cmp r2, $1
+    addeq r0, r0, $(EZ_TRAMP_CHEATS_OFF - EZ_TRAMP_HANDLER_OFF)
+    movhi r0, r2
     str r0, [r1, #-4]
     ldr r1, spill_addr
     b restore_regs
@@ -820,7 +827,52 @@ cheat_process_thumb:
   pop {r0}
   bx r0
 
+#ifdef EZFLASH_OMEGA
+// This block is copied to some unused area of the ROM (with the active cheats after it)
+// for the games that cannot see the menu. This way there's no need to change the cart
+// mappings on every frame.
+.arm
+.balign 4
+.global omega_embed_start
+omega_embed_start:
+omega_embed_next:
+  .word 0                    // Next handler (the trampoline, it checks the keys)
+  // IRQ handler, r0 is 0x04000000
+  ldr r1, [r0, #(REG_IF - 2)]
+  and r1, r1, r1, lsr #16    // Only if the V-Blank interrupt is enabled
+  tst r1, $0x1
+  ldreq pc, [r0, #-12]
+  push {lr}
+  adrl r0, omega_embed_end
+  adr r1, (omega_embed_thumb + 1)
+  mov lr, pc
+  bx r1
+  pop {lr}
+  mov r0, $0x04000000
+  ldr pc, omega_embed_next
+
+.thumb
+.balign 4
+omega_embed_thumb:
+  push {lr}
+1:
+  ldrb r1, [r0]              // Each cheat has an end mark, 0xFF means there are no more
+  cmp r1, $0xFF
+  beq 2f
+  bl cheat_exec
+  b 1b
+2:
+  pop {r1}
+  bx r1
+#endif
+
 #include "cheat_exec.S"
+
+#ifdef EZFLASH_OMEGA
+.balign 4
+.global omega_embed_end
+omega_embed_end:
+#endif
 
 .arm
 .balign 4

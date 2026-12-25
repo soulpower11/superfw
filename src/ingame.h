@@ -63,6 +63,8 @@ typedef struct {
   uint32_t omega_game_delta;           // Game address - window address
   uint32_t omega_game_page;            // ROM page where the game lives
   uint32_t omega_tramp_handler;        // Trampoline IRQ handler address (if any)
+  uint32_t omega_embed_offset;         // Unused ROM area (PSRAM offset) for active cheats
+  uint32_t omega_embed_size;           // Zero if there's none
 #endif
 } t_igmenu;
 

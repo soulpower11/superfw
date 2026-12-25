@@ -42,7 +42,7 @@ void ez_psram_write(uint32_t offset, const void *src, unsigned size);
 
 // The cart's clock. Reading fails if there's no valid date and time.
 bool ez_clock_read(t_dec_date *d);
-bool ez_clock_set(const t_dec_date *d);
+const char *ez_clock_set(const t_dec_date *d);
 bool ez_clock_peek(bool used_by_game, t_dec_date *d);     // For the in-game menu
 // Checks the clock and its battery, returns a message for the user.
 const char *ez_clock_check();
@@ -69,6 +69,9 @@ unsigned ez_launch_nor(
   const uint8_t *gcode, unsigned startblk, unsigned numblks, int save_type, bool manual_save,
   const char *savefn, t_sram_load_policy loadp, t_sram_save_policy savep,
   const t_rtc_info *rtcinfo);
+
+// Appends some information to the log file
+void ez_log(const char *fn, const char *info);
 
 // Loads the cheats for a game, supports EZ-Flash's cheat library. Returns its size (or negative)
 int ez_find_cheats(const char *fn, const char *gcode, uint8_t version, char *path, unsigned pathsize, uint8_t *buffer, unsigned maxsize);
