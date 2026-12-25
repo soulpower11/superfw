@@ -262,7 +262,9 @@ typedef struct {
   bool use_dsaving;                   // Whether we use direct-saving mode
   bool ingame_menu_enabled;           // Enable the in-game menu.
   bool rtc_patch_enabled;             // Patch for RTC workarounds.
+  #ifdef EZFLASH_OMEGA
   uint32_t blankoff;                  // Offset of some unused area in the ROM (or zero)
+  #endif
 } t_load_gba_info;
 
 typedef struct {
