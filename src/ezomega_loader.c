@@ -1,0 +1,558 @@
+/*
+ * Copyright (C) 2024 David Guillen Fandos <david@davidgf.net>
+ *
+ * This program is free software: you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.	 See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see
+ * <http://www.gnu.org/licenses/>.
+ */
+
+// Game launching for the EZ-Flash Omega. Follows what EZ-Flash's own kernel does
+// (omega-kernel, Apache-2.0): the cart emulates the save chips and mirrors save
+// memory to the SD card. For that it needs to know the sectors of the .sav file.
+
+#include <string.h>
+
+#include "gbahw.h"
+#include "compiler.h"
+#include "common.h"
+#include "config.h"
+#include "ezomega.h"
+#include "ezomega_saves.h"
+#include "ingame.h"
+#include "flash_mgr.h"
+#include "fonts/font_render.h"
+#include "save.h"
+#include "settings.h"
+#include "util.h"
+#include "fatfs/ff.h"
+
+#pragma GCC optimize ("Os")
+
+#define NORETURN             __attribute__((noreturn))
+
+#define LOAD_BS              (8*1024)
+#define ING_PALETTE_BASE     240             // Same as in loader.c
+#define NOSAVE_FILEPATH      "/.superfw/nosave.tmp"
+
+// Save modes, as understood by the cart.
+#define EZSAVE_NONE          0x00
+#define EZSAVE_EMU           0x10     // 64KiB SRAM (emulators, homebrew)
+#define EZSAVE_SRAM          0x11
+#define EZSAVE_EEPROM4K      0x21
+#define EZSAVE_EEPROM64K     0x22
+#define EZSAVE_EEPROM64K_BIG 0x23     // For big ROMs, EEPROM at 0x0DFFFFxx
+#define EZSAVE_FLASH1M       0x31
+#define EZSAVE_FLASH512K     0x32
+
+// Table layout, in words.
+#define EZTBL_WORDS          256
+#define EZTBL_ROMSIZE        (0x1F0 / 4)
+#define EZTBL_COPYMODE       (0x1F4 / 4)
+#define EZTBL_CLUSTERSIZE    (0x1F8 / 4)
+#define EZTBL_SAVEINFO       (0x1FC / 4)
+#define EZTBL_SAVEMAP        (0x200 / 4)
+
+extern FATFS sdfs;
+
+static unsigned savemode_size(uint8_t mode) {
+  switch (mode) {
+  case EZSAVE_NONE:          return 0;
+  case EZSAVE_SRAM:          return 32*1024;
+  case EZSAVE_EEPROM4K:      return 512;
+  case EZSAVE_EEPROM64K:
+  case EZSAVE_EEPROM64K_BIG: return 8*1024;
+  case EZSAVE_FLASH1M:       return 128*1024;
+  default:                   return 64*1024;
+  }
+}
+
+static uint8_t guess_savemode(const uint8_t *gcode, uint32_t fs, const t_patch *ptch) {
+  const uint32_t code = gcode[0] | (gcode[1] << 8) | (gcode[2] << 16) | (gcode[3] << 24);
+
+  // The vendor table is the best source. Our patches do not need to be precise
+  // about EEPROM sizes, but the cart does.
+  const uint32_t *codes = ez_savemode_codes;
+  for (unsigned g = 0; g < ARRAY_SIZE(ez_savemode_groups); g++)
+    for (unsigned i = 0; i < ez_savemode_groups[g].count; i++)
+      if (*codes++ == code)
+        return ez_savemode_groups[g].mode;
+
+  if (ptch) {
+    switch (ptch->save_mode) {
+    case SaveTypeSRAM:       return EZSAVE_SRAM;
+    case SaveTypeFlash512K:  return EZSAVE_FLASH512K;
+    case SaveTypeFlash1024K: return EZSAVE_FLASH1M;
+    case SaveTypeEEPROM4K:
+    case SaveTypeEEPROM64K:  return fs > 0x1200000 ? EZSAVE_EEPROM64K_BIG : EZSAVE_EEPROM64K;
+    default: break;
+    };
+  }
+  return EZSAVE_EMU;
+}
+
+// Ensures that the save file exists, has the right size and is contiguous.
+// Returns its first sector (zero on error) and loads it into save memory.
+static LBA_t prepare_save(const char *savefn, unsigned size, bool reset, bool nosave) {
+  const bool exists = check_file_exists(savefn);
+  const char *src = (exists && !reset) ? savefn : NULL;
+  const char *final = nosave ? NOSAVE_FILEPATH : savefn;
+  LBA_t lba = 0;
+
+  if (nosave) {
+    // Let the cart write to some temp file, so the actual save is untouched.
+    if (!copy_save_contiguous_file(src, NOSAVE_FILEPATH, size))
+      return 0;
+  }
+  else {
+    FILINFO info;
+    const bool usable = src && !backup_sram_default &&
+                        FR_OK == f_stat(savefn, &info) && info.fsize == size &&
+                        file_is_contiguous(savefn, NULL);
+    if (!usable) {
+      // Create a new file and rotate the existing one (always preserve it).
+      char tmpfn[MAX_FN_LEN];
+      strcpy(tmpfn, savefn);
+      replace_extension(tmpfn, ".tmp.sav");
+      if (!copy_save_contiguous_file(src, tmpfn, size))
+        return 0;
+      strcpy(tmpfn, savefn);
+      replace_extension(tmpfn, "");
+      rotate_savefile(tmpfn, exists ? MAX(1, backup_sram_default) : backup_sram_default);
+    }
+  }
+
+  // Never give the cart any sector unless we are positive that it is correct.
+  FILINFO info;
+  if (FR_OK != f_stat(final, &info) || info.fsize != size)
+    return 0;
+  if (!file_is_contiguous(final, &lba) || !load_save_sram(final))
+    return 0;
+
+  return lba;
+}
+
+// Sets up save memory and fills the table that tells the cart where to store it.
+static bool setup_save(
+  uint32_t *table, uint8_t mode, uint32_t romsize, const char *savefn,
+  t_sram_load_policy loadp, t_sram_save_policy savep
+) {
+  const unsigned size = savemode_size(mode);
+
+  f_mkdir(SUPERFW_DIR);
+  memset(table, 0, EZTBL_WORDS * sizeof(uint32_t));
+  table[2] = 0xFFFFFFFF;                // Empty ROM map: we load it ourselves.
+
+  if (size) {
+    LBA_t lba = prepare_save(savefn, size, loadp == SaveLoadReset, savep == SaveDisable);
+    ez_set_rampage(0);
+    if (!lba)
+      return false;
+
+    // List of (file sector, card sector) pairs. Only one, it is contiguous.
+    table[EZTBL_SAVEMAP + 0] = 0;
+    table[EZTBL_SAVEMAP + 1] = lba;
+    table[EZTBL_SAVEMAP + 2] = 0xFFFFFFFF;
+    table[EZTBL_SAVEMAP + 3] = 0;
+  }
+
+  table[EZTBL_ROMSIZE]     = romsize;
+  table[EZTBL_COPYMODE]    = 2;         // Do not load the ROM
+  table[EZTBL_CLUSTERSIZE] = sdfs.csize;
+  table[EZTBL_SAVEINFO]    = (mode << 24) | size;
+  return true;
+}
+
+// The menu must fit in a single PSRAM window. Avoids the first one, since that is
+// where our own assets (ie. the fonts that we need to copy) live.
+// Uses the biggest area, so there is as much space as possible for savestates.
+bool ez_find_igm_space(const uint8_t *gcode, uint32_t fs, const t_patch *ptch, unsigned cheats_size, uint32_t *offset, uint32_t *size) {
+  const uint32_t reqsz = ROUND_UP2(ingame_menu_payload.menu_rsize + ez_small_font_size() + cheats_size, 1024);
+  *offset = *size = 0;
+
+  // The EEPROM is mapped on top of the upper 16MiB of the ROM (all of it, given that the
+  // cart cannot tell apart 0x0D000000 from 0x09000000), except for some big games.
+  const uint8_t mode = guess_savemode(gcode, fs, ptch);
+  const unsigned maxwin = (mode == EZSAVE_EEPROM4K || mode == EZSAVE_EEPROM64K) ? 2 : 4;
+
+  fs = ez_effective_romsize(gcode, fs);
+
+  for (unsigned w = 1; w < maxwin; w++) {
+    // Some patches use the very end of the PSRAM (see ezomega_special_data.h)
+    const uint32_t wstart = w * EZ_PSRAM_WINSIZE;
+    const uint32_t wend = wstart + EZ_PSRAM_WINSIZE - (w == 3 ? 10*1024 : 0);
+
+    // Try to place it after the ROM (leave 1KB for patches).
+    const uint32_t start = MAX(wstart, ROUND_UP2(fs, 1024) + 1024);
+    if (start + reqsz <= wend && wend - start > *size) {
+      *offset = start;
+      *size = wend - start;
+    }
+
+    // Look for a hole in the ROM too.
+    if (ptch && ptch->hole_size && ptch->hole_addr + ptch->hole_size <= fs) {
+      const uint32_t hstart = MAX(wstart, ROUND_UP2(ptch->hole_addr, 1024));
+      const uint32_t hend = MIN(wend, (ptch->hole_addr + ptch->hole_size) & ~1023);
+      if (hstart + reqsz <= hend && hend - hstart > *size) {
+        *offset = hstart;
+        *size = hend - hstart;
+      }
+    }
+  }
+  return *size != 0;
+}
+
+// Copies data between windows, using a buffer since we cannot map both.
+static void copy_assets(uint32_t offset, const uint8_t *src, unsigned size) {
+  for (unsigned i = 0; i < size; i += LOAD_BS) {
+    uint32_t tmp[LOAD_BS/4];
+    dma_memcpy16(tmp, &src[i], LOAD_BS / 2);
+    ez_psram_write(offset + i, tmp, MIN(LOAD_BS, ROUND_UP2(size - i, 2)));
+  }
+}
+
+static void load_igm(uint32_t offset, uint32_t space, const char *fn, bool rtc_patches, unsigned cheats) {
+  const unsigned menu_size = ingame_menu_payload.menu_rsize;
+  const uint32_t baddr = EZ_PSRAM_WINDOW + (offset % EZ_PSRAM_WINSIZE);
+
+  // Use the full font, unless that leaves no space for savestates.
+  const unsigned fullsz = font_block_size();
+  const bool use_full = menu_size + fullsz + cheats + SAVESTATE_SLOT_SIZE <= space;
+  const unsigned fontsz = use_full ? fullsz : ez_small_font_size();
+  const uint8_t *cheatptr = (uint8_t*)&ROM_FONTBASE_U8[fullsz];
+
+  if (use_full)
+    copy_assets(offset + menu_size, (uint8_t*)ROM_FONTBASE_U8, fullsz);
+  else
+    ez_write_small_font(offset + menu_size, cheatptr, cheats);
+  copy_assets(offset + menu_size + fontsz, cheatptr, cheats);
+
+  ez_psram_write(offset, &ingame_menu_payload, ROUND_UP2(ingame_menu_payload_size, 2));
+
+  // Fill in the header
+  t_igmenu igm;
+  memcpy(&igm, &ingame_menu_payload, sizeof(igm));
+  igm.menu_hotkey = hotkey_list[hotkey_combo].mask;
+  igm.menu_lang = lang_id;
+  igm.menu_use_directsave = 0;
+  igm.menu_anim_speed = anim_speed;
+  igm.menu_font_base = baddr + menu_size;
+  igm.menu_cheats_base = cheats ? baddr + menu_size + fontsz : 0;
+  igm.scratch_space_base = baddr + menu_size + fontsz + cheats;
+  igm.scratch_space_size = space - (menu_size + fontsz + cheats);
+  igm.menu_has_rtc_support = rtc_patches;
+  igm.savefile_backups = 0;
+  for (unsigned i = 0; i < ARRAY_SIZE(igm.menu_palette); i++)
+    igm.menu_palette[i] = MEM_PALETTE[ING_PALETTE_BASE + i];
+
+  // The cart takes care of saving. The menu must never replace the .sav file,
+  // since the cart would keep on writing to the old sectors.
+  memset(igm.savefile_pattern, 0, sizeof(igm.savefile_pattern));
+
+  char sfn[MAX_FN_LEN];
+  memset(sfn, 0, sizeof(sfn));
+  savestate_filename_calc(fn, sfn);
+  memcpy(igm.statefile_pattern, sfn, sizeof(igm.statefile_pattern));
+
+  igm.omega_window = (offset / EZ_PSRAM_WINSIZE) << 12;
+  igm.omega_game_delta = GBA_ROM_BASE + offset - baddr;
+
+  ez_psram_write(offset, &igm, sizeof(igm));
+}
+
+// Loads part of a file at a given PSRAM offset. Must be sector aligned, except for the end.
+static bool load_range(FIL *fd, uint32_t start, uint32_t end, uint32_t offset, progress_fn progress) {
+  if (start >= end)
+    return true;
+  if (FR_OK != f_lseek(fd, start))
+    return false;
+
+  for (uint32_t i = start; i < end; i += LOAD_BS) {
+    if (progress && !((i - start) & (128*1024 - 1)))
+      progress(i >> 10, end >> 10);
+
+    // Data must go through RAM, since we cannot DMA from the SD buffer to PSRAM.
+    UINT rdbytes;
+    uint32_t tmp[LOAD_BS/4];
+    const unsigned toread = MIN(LOAD_BS, end - i);
+    if (FR_OK != f_read(fd, tmp, toread, &rdbytes) || rdbytes != toread)
+      return false;
+    ez_psram_write(offset + i, tmp, ROUND_UP2(toread, 2));
+  }
+  return true;
+}
+
+static bool load_file(const char *fn, uint32_t offset, uint32_t *size, progress_fn progress) {
+  FIL fd;
+  if (FR_OK != f_open(&fd, fn, FA_READ))
+    return false;
+  const bool ok = load_range(&fd, 0, f_size(&fd), offset, progress);
+  if (size)
+    *size = f_size(&fd);
+  f_close(&fd);
+  return ok;
+}
+
+// Fills a list of file fragments: pairs of (file sector, card sector).
+static bool fill_file_map(FIL *fd, uint32_t *map, unsigned maxwords) {
+  const uint32_t clsize = sdfs.csize * 512;
+  const uint32_t numcl = DIV_ROUND_UP(f_size(fd), clsize);
+  uint32_t prev = 0;
+  unsigned n = 0;
+
+  for (uint32_t i = 0; i < numcl; i++) {
+    // Seek to the end of each cluster, so that it does not need to read any data.
+    if (FR_OK != f_lseek(fd, MIN((FSIZE_t)(i + 1) * clsize, f_size(fd))) || fd->clust < 2)
+      return false;
+    if (!i || fd->clust != prev + 1) {
+      if (n + 4 > maxwords)
+        return false;            // Too many fragments!
+      map[n++] = i * sdfs.csize;
+      map[n++] = sdfs.database + (fd->clust - 2) * sdfs.csize;
+    }
+    prev = fd->clust;
+  }
+  map[n++] = 0xFFFFFFFF;
+  map[n++] = 0;
+  return true;
+}
+
+// Checks some sectors, to be sure that the cart did what we think it did.
+static bool verify_rom(FIL *fd, uint32_t start, uint32_t end) {
+  #define VERIFY_COUNT   32
+  if (start >= end || end - start < 1024)
+    return true;
+
+  // Always go forward (and avoid cluster boundaries), since seeking backwards is slow.
+  const uint32_t step = MAX((end - start) / VERIFY_COUNT, 64*1024) & ~1023U;
+  const uint32_t last = ((end - start) & ~1023U) - 1024;
+  for (uint32_t i = 0; i <= last; i = (i == last) ? last + 1 : MIN(i + step, last)) {
+    uint32_t tmp[512/4];
+    UINT rdbytes;
+    const uint32_t off = start + i + 512;
+    if (FR_OK != f_lseek(fd, off) || FR_OK != f_read(fd, tmp, sizeof(tmp), &rdbytes) || rdbytes != sizeof(tmp))
+      return false;
+
+    ez_set_psram_window(off / EZ_PSRAM_WINSIZE);
+    const bool ok = !memcmp(tmp, (void*)(EZ_PSRAM_WINDOW + off % EZ_PSRAM_WINSIZE), sizeof(tmp));
+    ez_set_psram_window(0);
+    if (!ok)
+      return false;
+  }
+  return true;
+}
+
+// Loads the ROM, except for the gap (used by the in-game menu). The cart can load ROMs
+// on its own, if we provide a list of sectors, which is way faster.
+static bool load_rom(
+  const char *fn, uint32_t fs, uint32_t *table,
+  uint32_t gap_start, uint32_t gap_end, progress_fn progress
+) {
+  FIL fd;
+  if (FR_OK != f_open(&fd, fn, FA_READ))
+    return false;
+
+  // Do not let the cart write close to the gap, it might copy full clusters.
+  const bool gap = gap_start < gap_end;
+  const uint32_t clsize = sdfs.csize * 512;
+  uint32_t hwsize = fs;
+  if (gap && ROUND_UP(fs, clsize) > gap_start)
+    hwsize = (MIN(fs, gap_start) / clsize) * clsize;
+
+  // Too small, or slow loading requested.
+  if (hwsize < 256*1024 || use_slowld)
+    hwsize = 0;
+
+  if (hwsize) {
+    uint32_t hwtable[EZTBL_WORDS];
+    memcpy(hwtable, table, sizeof(hwtable));
+    hwtable[EZTBL_ROMSIZE]  = hwsize;
+    hwtable[EZTBL_COPYMODE] = 1;
+    if (!fill_file_map(&fd, hwtable, EZTBL_ROMSIZE) ||
+        !ez_send_table_and_load(hwtable, hwsize, progress) ||
+        !verify_rom(&fd, 0, hwsize))
+      hwsize = 0;                // Load it on our own then.
+  }
+
+  // Load the remaining data.
+  const uint32_t lowend = gap ? MIN(fs, gap_start) : fs;
+  const bool ok = load_range(&fd, hwsize, lowend, 0, progress) &&
+                  verify_rom(&fd, hwsize, lowend) &&
+                  (!gap || (load_range(&fd, gap_end, fs, 0, progress) &&
+                            verify_rom(&fd, gap_end, fs)));
+  f_close(&fd);
+
+  // The table must have the right ROM size.
+  if (hwsize != fs)
+    ez_send_table(table);
+  return ok;
+}
+
+// Checks that the menu is still there after loading the ROM.
+static bool check_igm(uint32_t offset) {
+  ez_set_psram_window(offset / EZ_PSRAM_WINSIZE);
+  const uint8_t *p = (uint8_t*)(EZ_PSRAM_WINDOW + offset % EZ_PSRAM_WINSIZE);
+  const bool ret = !memcmp(&p[sizeof(t_igmenu)], (uint8_t*)&ingame_menu_payload + sizeof(t_igmenu),
+                           ingame_menu_payload_size - sizeof(t_igmenu));
+  ez_set_psram_window(0);
+  return ret;
+}
+
+// The menu fonts and data are gone by now, so there is no way back.
+static void NORETURN fatal_load_error() {
+  REG_IME = 0;
+  MEM_PALETTE[0] = 0x001F;     // Red screen
+  REG_DISPCNT = 0;
+  while (1);
+}
+
+static void NORETURN boot_page(uint16_t page, bool via_bios, bool cart_rtc, bool autosave) {
+  REG_IME = 0;
+  ez_set_psram_window(0);
+  ez_set_rampage(0);
+  ez_set_autosave(autosave ? 1 : 0);
+  ez_set_rtc(cart_rtc ? 1 : 0);
+  ez_set_rompage(page);
+
+  REG_WAITCNT = 0;             // Like a real boot, games will set it up.
+  launch_reset(via_bios, use_fastew);
+  while (1);
+}
+
+NOINLINE
+unsigned ez_launch_gba(
+  const char *fn, uint32_t fs, const t_rom_header *hdr, const t_patch *ptch,
+  const char *savefn, t_sram_load_policy loadp, t_sram_save_policy savep,
+  const t_rtc_info *rtcinfo,
+  bool ingame_menu, unsigned cheats_size,
+  progress_fn progress
+) {
+  uint32_t igm_off = 0, igm_space = 0;
+  if (ingame_menu && !ez_find_igm_space(hdr->gcode, fs, ptch, cheats_size, &igm_off, &igm_space))
+    return ERR_NO_PAYLOAD_SPACE;
+
+  const uint8_t mode = guess_savemode(hdr->gcode, fs, ptch);
+  uint32_t table[EZTBL_WORDS];
+  if (!setup_save(table, mode, fs, savefn, loadp, savep))
+    return ERR_SAVE_CANTWRITE;
+
+  // Install the menu first, loading the ROM overwrites our assets.
+  if (ingame_menu)
+    load_igm(igm_off, igm_space, fn, rtcinfo != NULL, cheats_size);
+
+  if (!load_rom(fn, fs, table, igm_off, igm_off + igm_space, progress))
+    fatal_load_error();
+  if (ingame_menu && !check_igm(igm_off))
+    ingame_menu = false;               // Should never happen
+
+  // Apply patches, one window at a time.
+  const unsigned special = ez_special_prepare((void*)EZ_PSRAM_WINDOW, fs, hdr->gcode, ptch);
+  if (ptch) {
+    for (unsigned w = 0; w * EZ_PSRAM_WINSIZE < fs; w++) {
+      ez_set_psram_window(w);
+      patch_apply_rom((uint8_t*)EZ_PSRAM_WINDOW, EZ_PSRAM_WINSIZE, w * EZ_PSRAM_WINSIZE,
+                      false, ptch, rtcinfo != NULL, ingame_menu ? GBA_ROM_BASE + igm_off : 0, 0);
+    }
+  }
+  for (unsigned w = 0; w < 4; w++) {
+    ez_set_psram_window(w);
+    ez_special_apply((void*)EZ_PSRAM_WINDOW, w * EZ_PSRAM_WINSIZE, EZ_PSRAM_WINSIZE);
+  }
+  ez_set_psram_window(0);
+
+  if (special & EZSPECIAL_MIRROR)
+    for (unsigned i = 1024*1024; i < EZ_PSRAM_WINSIZE; i += 64*1024)
+      dma_memcpy16((void*)(EZ_PSRAM_WINDOW + i), (void*)(EZ_PSRAM_WINDOW + (i % (1024*1024))), 32*1024);
+
+  // The BIOS validates the header. Otherwise leave it as it is.
+  if (boot_bios_splash)
+    fix_gba_header((uint16_t*)EZ_PSRAM_WINDOW);
+
+  // Emulated clock values live in unused CPU registers, they survive the reset.
+  if (rtcinfo)
+    set_undef_lrsp(rtcinfo->timestamp, rtcinfo->ts_step);
+
+  boot_page(EZ_PAGE_PSRAM, boot_bios_splash, !rtcinfo, !(special & EZSPECIAL_MANUALSAVE));
+}
+
+NOINLINE
+unsigned ez_launch_nor(
+  const uint8_t *gcode, unsigned startblk, unsigned numblks, int save_type, bool manual_save,
+  const char *savefn, t_sram_load_policy loadp, t_sram_save_policy savep,
+  const t_rtc_info *rtcinfo
+) {
+  if (!startblk || !numblks || startblk + numblks > NOR_BLOCK_COUNT)
+    return ERR_LOAD_BADROM;
+
+  // Only the save type matters here
+  t_patch p;
+  memset(&p, 0, sizeof(p));
+  p.save_mode = save_type < 0 ? SaveTypeNone : save_type;
+
+  const uint32_t romsize = numblks * NOR_BLOCK_SIZE;
+  const uint8_t mode = guess_savemode(gcode, romsize, save_type < 0 ? NULL : &p);
+  uint32_t table[EZTBL_WORDS];
+  if (!setup_save(table, mode, romsize, savefn, loadp, savep))
+    return ERR_SAVE_CANTWRITE;
+  ez_send_table(table);
+
+  if (rtcinfo)
+    set_undef_lrsp(rtcinfo->timestamp, rtcinfo->ts_step);
+
+  boot_page(startblk * (NOR_BLOCK_SIZE / (128*1024)), boot_bios_splash, !rtcinfo, !manual_save);
+}
+
+NOINLINE
+unsigned ez_launch_emu(
+  const char *fn, uint32_t fs, const t_emu_loader *ldinfo,
+  const char *savefn, progress_fn progress
+) {
+  if (fs > 8*1024*1024)
+    return ERR_LOAD_BADROM;
+
+  char emupath[64];
+  const void *emupload = NULL;
+  if (!memcmp(ldinfo->emu_name, "vfs:", 4)) {
+    emupload = get_vfile_ptr(&ldinfo->emu_name[4]);
+    if (!emupload)
+      return ERR_LOAD_NOEMU;
+  }
+  else {
+    strcpy(emupath, EMULATORS_PATH);
+    strcat(emupath, ldinfo->emu_name);
+    strcat(emupath, ".gba");
+    if (!check_file_exists(emupath))
+      return ERR_LOAD_NOEMU;
+  }
+
+  const t_sram_load_policy lp = check_file_exists(savefn) ? SaveLoadSav : SaveLoadReset;
+  uint32_t table[EZTBL_WORDS];
+  if (!setup_save(table, EZSAVE_EMU, fs, savefn, lp, SaveReboot))
+    return ERR_LOAD_BADROM;
+  ez_send_table(table);
+
+  uint8_t *const base = (uint8_t*)EZ_PSRAM_WINDOW;
+  uint32_t off;
+  if (emupload)
+    off = upkr_unpack16(base, emupload);
+  else if (!load_file(emupath, 0, &off, NULL))
+    fatal_load_error();
+
+  if (ldinfo->hndlr)
+    off += ldinfo->hndlr(&base[off], fn, fs);
+
+  if (!load_file(fn, off, NULL, progress))
+    fatal_load_error();
+
+  boot_page(EZ_PAGE_PSRAM, false, true, true);
+}
+
