@@ -807,20 +807,20 @@ static void prepare_gba_cheats(const char *gcode, uint8_t ver, t_load_gba_lcfg *
                    gcode[0], gcode[1], gcode[2], gcode[3], ver);
       data->cheats_found = check_file_exists(data->cheatsfn);
       WRITE_LOG("No cheat file found at '%s'", data->cheatsfn);
+    }
 
-      // Load the cheats into memory if enabled.
-      if (data->cheats_found) {
-        // Load the cheats to the ROM area, just after the font pack. This is for easier relocation.
-        uint8_t *cheat_area = (uint8_t*)(ROM_FONTBASE_U8 + font_block_size());
-        unsigned max_area = 1536*1024 - font_block_size();    // 1.5MB is reserved at the end.
-        int cheatsz = open_read_cheats(cheat_area, max_area, data->cheatsfn);
-        if (cheatsz < 0)
-          data->cheats_found = false;
-        else
-          data->cheats_size = cheatsz;
+    // Load the cheats into memory if enabled.
+    if (data->cheats_found) {
+      // Load the cheats to the ROM area, just after the font pack. This is for easier relocation.
+      uint8_t *cheat_area = (uint8_t*)(ROM_FONTBASE_U8 + font_block_size());
+      unsigned max_area = 1536*1024 - font_block_size();    // 1.5MB is reserved at the end.
+      int cheatsz = open_read_cheats(cheat_area, max_area, data->cheatsfn);
+      if (cheatsz < 0)
+        data->cheats_found = false;
+      else
+        data->cheats_size = cheatsz;
 
-        WRITE_LOG("Loaded cheats returned %d", cheatsz);
-      }
+      WRITE_LOG("Loaded cheats returned %d", cheatsz);
     }
   }
   data->use_cheats = enable_cheats && data->cheats_found && prefer_cheats;
