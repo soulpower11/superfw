@@ -35,6 +35,12 @@
 #include "emu.h"
 #include "recent.h"
 #include "flash_mgr.h"
+#ifdef EZFLASH_OMEGA
+  #include "ezomega.h"
+  #define IS_OMEGA   true
+#else
+  #define IS_OMEGA   false
+#endif
 #include "flash.h"
 #include "sha256.h"
 #include "supercard_driver.h"
@@ -108,6 +114,17 @@ enum {
   UiSetMAX   = 5,
 };
 
+#ifdef EZFLASH_OMEGA
+enum {
+  ToolsBatteryTest = 0,       // It's actually the clock battery test
+  ToolsSDBench,
+  ToolsFlashBak,
+  ToolsFlashClr,
+  ToolsMAX,
+  ToolsSDRAMTest,             // Not available (hidden)
+  ToolsSRAMTest,
+};
+#else
 enum {
   ToolsSDRAMTest = 0,
   ToolsSRAMTest,
@@ -119,14 +136,17 @@ enum {
   #endif
   ToolsMAX,
 };
+#endif
 
 enum {
   SettTitle1 = 0,
   SettHotkey,
   SettBootType,
   SettFastSD,
+  #ifndef EZFLASH_OMEGA
   #ifdef SUPPORT_NORGAMES
   SettVerifyNOR,
+  #endif
   #endif
   SettFastEWRAM,
   SettSaveLoc,
@@ -142,11 +162,17 @@ enum {
   DefsRTCEnb,
   DefsRTCVal,
   DefsRTCSpeed,
+  #ifndef EZFLASH_OMEGA
   DefsLoadPol,
   DefsSavePol,
   DefsPrefDS,
+  #endif
   SettSave,
-  SettMAX
+  SettMAX,
+  #ifdef EZFLASH_OMEGA
+  // These do not make sense in the Omega, they can't be selected (nor displayed).
+  SettVerifyNOR, DefsLoadPol, DefsSavePol, DefsPrefDS
+  #endif
 };
 
 enum {
@@ -178,12 +204,21 @@ enum {
   GBALdSetCheats = 3,
   GBALdRemember  = 4,
 
+  #ifdef EZFLASH_OMEGA
+  GBAPatchCNT  = 4,
+  GBALoadPatch = 0,
+  GBAInGameMen = 1,
+  GBARTCPatch  = 2,
+  GBAPatchGen  = 3,
+  GBASavePatch = 99,       // Not available: save patches are not needed
+  #else
   GBAPatchCNT  = 5,
   GBALoadPatch = 0,
   GBASavePatch = 1,
   GBAInGameMen = 2,
   GBARTCPatch  = 3,
   GBAPatchGen  = 4,
+  #endif
 };
 
 enum {
@@ -391,9 +426,16 @@ typedef struct {
   t_reg_entry_max nordata;
 } t_sdram_state;
 
-_Static_assert (sizeof(t_sdram_state) <= 10.5*1024*1024, "scratch SDRAM doesn't exceed 10.5MB");
+#ifdef EZFLASH_OMEGA
+  _Static_assert (sizeof(t_sdram_state) <= 6*1024*1024, "scratch PSRAM doesn't exceed 6MB");
+  // Can only choose between loading and clearing the save.
+  #define CYCLE_LOAD_POLICY(v, inc)   ((v) == SaveLoadReset ? SaveLoadSav : SaveLoadReset)
+#else
+  _Static_assert (sizeof(t_sdram_state) <= 10.5*1024*1024, "scratch SDRAM doesn't exceed 10.5MB");
+  #define CYCLE_LOAD_POLICY(v, inc)   (((v) + (inc)) % SaveLoadCNT)
+#endif
 
-t_sdram_state *sdr_state = (t_sdram_state*)0x08000000;
+t_sdram_state *sdr_state = (t_sdram_state*)ROM_SCRATCH_U8;
 
 typedef struct {
   uint16_t x, y;
@@ -594,6 +636,11 @@ static const t_patch * get_game_patch(const t_load_gba_info *info) {
 
 bool ingame_menu_avail_sdram(const t_load_gba_info *info) {
   const t_patch *p = get_game_patch(info);
+  #ifdef EZFLASH_OMEGA
+  uint32_t off, size;
+  return p && p->irqh_ops > 0 && ez_find_igm_space(info->romh.gcode, info->romfs, p, spop.p.load.l.cheats_size, &off, &size);
+  #endif
+
   // Necessary size to load the IGM (+fonts +cheats)
   const unsigned igm_reqsz = ROUND_UP2(ingame_menu_payload.menu_rsize + font_block_size() + spop.p.load.l.cheats_size, 1024);
 
@@ -609,6 +656,10 @@ bool ingame_menu_avail_sdram(const t_load_gba_info *info) {
 }
 
 bool ingame_menu_avail_flash(const t_load_gba_info *info) {
+  #ifdef EZFLASH_OMEGA
+  return false;     // Not supported yet
+  #endif
+
   const t_patch *p = get_game_patch(info);
 
   // Checks if the ROM is small enough so the last 4MiB block can be remapped.
@@ -624,6 +675,10 @@ bool ingame_menu_avail_flash(const t_load_gba_info *info) {
 
 // Calculates whether DirectSaving can be used given some information.
 bool dirsav_avail_sdram(const t_load_gba_info *info) {
+  #ifdef EZFLASH_OMEGA
+  return false;     // Not needed, the cart saves to SD on its own
+  #endif
+
   const t_patch *p = get_game_patch(info);
 
   // Check if there's enough space for it! (Placing it at the end).
@@ -636,6 +691,10 @@ bool dirsav_avail_sdram(const t_load_gba_info *info) {
 }
 
 bool dirsav_avail_flash(const t_load_gba_info *info) {
+  #ifdef EZFLASH_OMEGA
+  return false;     // Not needed, the cart saves to SD on its own
+  #endif
+
   const t_patch *p = get_game_patch(info);
 
   // Checks if the ROM is small enough so the last 4MiB block can be remapped.
@@ -765,6 +824,13 @@ static void prepare_gba_settings(t_load_gba_lcfg *data, bool uses_dsaving, uint3
   else
     WRITE_LOG("No savefile found for '%s'", data->savefn);
 
+  #ifdef EZFLASH_OMEGA
+  // The cart always loads (and stores) saves. It knows about save types better than
+  // our patches, so do not disable saving when those say that there's no save.
+  uses_dsaving = game_no_save = false;
+  autoload_default = autosave_default = 1;
+  #endif
+
   // Use default settings (and file existance) to fill in default choice.
   // DirectSaving enabled overrides the other settings.
   if (uses_dsaving) {
@@ -814,6 +880,10 @@ static void browser_open_gba(const char *fn, uint32_t fs, bool prompt_patchgen) 
                          !spop.p.load.i.patches_datab_found && !spop.p.load.i.patches_cache_found);
       bool no_engine  = (ld_sett.patch_policy == PatchEngine && !spop.p.load.i.patches_cache_found);
       bool issfw = is_superfw(rmh);
+
+      #ifdef EZFLASH_OMEGA
+      prompt_patchgen &= ld_sett.use_igm;     // Mostly needed for the in-game menu.
+      #endif
 
       if (prompt_patchgen && !issfw && (no_patches || no_engine)) {
         // No patches found, ask the user if they want to generate patches
@@ -962,6 +1032,16 @@ static void recent_reload() {
 void start_emu_game(const t_emu_loader *ldinfo, const char *fn, uint32_t fs) {
   // Load: Sav/Reset Save: Reboot/Disable
   sram_filename_calc(fn, spop.p.load.l.savefn, save_path_default);
+  #ifdef EZFLASH_OMEGA
+  if (recent_menu)
+    insert_recent_flush(fn, FLAG_RECENT_SD);
+  unsigned ezerr = ERR_LOAD_NOEMU;
+  for (; ldinfo->emu_name && ezerr == ERR_LOAD_NOEMU; ldinfo++)
+    ezerr = ez_launch_emu(fn, fs, ldinfo, spop.p.load.l.savefn, loadrom_progress);
+  spop.alert_msg = msgs[lang_id][ezerr == ERR_LOAD_NOEMU ? MSG_ERR_NOEMU : MSG_ERR_READ];
+  return;
+  #endif
+
   t_sram_load_policy lp = check_file_exists(spop.p.load.l.savefn) ? SaveLoadSav : SaveLoadReset;
   unsigned errsave = prepare_sram_based_savegame(lp, SaveReboot, spop.p.load.l.savefn);
   if (errsave) {
@@ -992,6 +1072,12 @@ NOINLINE static void browser_open(const char *fn, uint32_t fs) {
   if (ext && !strcasecmp(ext, "gba"))
     // GBA ROMs (most likely)
     browser_open_gba(fn, fs, true);
+  #ifdef EZFLASH_OMEGA
+  else if (ext && !strcasecmp(ext, "sav"))
+    spop.alert_msg = "Saves load with their game";
+  else if (ext && !strcasecmp(ext, "fw"))
+    spop.alert_msg = "Not for this cart";
+  #endif
   else if (ext && !strcasecmp(ext, "sav")) {
     spop.pop_num = POPUP_SAVFILE;
     spop.selector = SavMAX;
@@ -1526,16 +1612,19 @@ static const char *render_gbarom_patching(volatile uint8_t *frame, const t_load_
   draw_central_text(msgs[lang_id][MSG_GBALOAD_MPATCH], frame, SCREEN_WIDTH/2, 23);
   draw_text_ovf(msgs[lang_id][MSG_DEFS_PATCH], frame, 12, 44, 224);
   draw_central_text(msgs[lang_id][MSG_PATCH_TYPE0 + info->patch_type], frame, 162, 44);
+  #ifndef EZFLASH_OMEGA
   draw_text_ovf(msgs[lang_id][MSG_LOADER_SAVET], frame, 12, 62, 224);
   draw_central_text(msgs[lang_id][MSG_LOADER_ST0 + (info->use_dsaving ? 0 : 1)], frame, 170, 62);
-  draw_text_ovf(msgs[lang_id][MSG_LOADER_MENU], frame, 12, 80, 224);
-  draw_central_text(msgs[lang_id][info->ingame_menu_enabled ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, 170, 80);
-  draw_text_ovf(msgs[lang_id][MSG_LOADER_RTCE], frame, 12, 98, 224);
-  draw_central_text(msgs[lang_id][info->rtc_patch_enabled ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, 170, 98);
+  #endif
+  const unsigned igmy = 44 + 18 * GBAInGameMen, rtcy = 44 + 18 * GBARTCPatch, geny = 44 + 18 * GBAPatchGen;
+  draw_text_ovf(msgs[lang_id][MSG_LOADER_MENU], frame, 12, igmy, 224);
+  draw_central_text(msgs[lang_id][info->ingame_menu_enabled ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, 170, igmy);
+  draw_text_ovf(msgs[lang_id][MSG_LOADER_RTCE], frame, 12, rtcy, 224);
+  draw_central_text(msgs[lang_id][info->rtc_patch_enabled ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, 170, rtcy);
 
-  draw_text_ovf(msgs[lang_id][MSG_LOADER_PTCH], frame, 12, 116, 224);
-  draw_box_outline(frame, 170 - 20, 170 + 20, 115, 133, FG_COLOR);
-  draw_central_text("▸", frame, 170, 116);
+  draw_text_ovf(msgs[lang_id][MSG_LOADER_PTCH], frame, 12, geny, 224);
+  draw_box_outline(frame, 170 - 20, 170 + 20, geny - 1, geny + 17, FG_COLOR);
+  draw_central_text("▸", frame, 170, geny);
 
   return (selector == GBALoadPatch) ? msgs[lang_id][MSG_PATCH_TYPE_I0 + info->patch_type] :
          (selector == GBASavePatch) ? msgs[lang_id][MSG_LOADER_ST_I0 + (info->use_dsaving ? 0 : 1)] :
@@ -1550,7 +1639,11 @@ static const char *render_gbarom_loading(volatile uint8_t *frame, const t_load_g
   draw_text_ovf(msgs[lang_id][MSG_LOADER_LOADP], frame, 12, 44, 224);
   draw_central_text(msgs[lang_id][MSG_LOADER_LOADP0 + data->sram_load_type], frame, 170, 44);
   draw_text_ovf(msgs[lang_id][MSG_LOADER_SAVEP], frame, 12, 62, 224);
+  #ifdef EZFLASH_OMEGA
+  draw_central_text(data->sram_save_type == SaveDisable ? "< Disabled >" : "< Automatic >", frame, 170, 62);
+  #else
   draw_central_text(msgs[lang_id][MSG_LOADER_SAVEP0 + data->sram_save_type], frame, 170, 62);
+  #endif
   draw_text_ovf(msgs[lang_id][MSG_DEF_RTCVAL], frame, 12, 80, 224);
   if (rtc_patching) {
     t_dec_date d;
@@ -1569,7 +1662,12 @@ static const char *render_gbarom_loading(volatile uint8_t *frame, const t_load_g
   render_icon(170-8, 116, ICON_DISK);
 
   return (selector == GBALdSetLoadP) ? msgs[lang_id][MSG_LOADER_LOADP_I0 + data->sram_load_type] :
+         #ifdef EZFLASH_OMEGA
+         (selector == GBALdSetSaveP) ? (data->sram_save_type == SaveDisable ? "Progress is lost, .sav file is untouched" :
+                                        "Saves to the SD card. Wait 10s before powering off!") :
+         #else
          (selector == GBALdSetSaveP) ? msgs[lang_id][MSG_LOADER_SAVEP_I0 + data->sram_save_type] :
+         #endif
          (selector == GBALdSetCheats && !enable_cheats) ? msgs[lang_id][MSG_CHEATSDIS_I] :
          (selector == GBALdSetCheats && !data->cheats_found) ? msgs[lang_id][MSG_CHEATSNOA_I] :
          (selector == GBALdRemember) ? msgs[lang_id][MSG_REMEMB_I] : NULL;
@@ -1780,13 +1878,13 @@ void render_settings(volatile uint8_t *frame) {
     draw_central_text(msgs[lang_id][MSG_BOOT_TYPE0 + boot_bios_splash], frame, colx, offy + rowh*optcnt++);
   }
 
-  if (optnum++ >= baseopt && optcnt < maxrows) {
+  if (SettFastSD < SettMAX && optnum++ >= baseopt && optcnt < maxrows) {
     draw_text_ovf(msgs[lang_id][MSG_SETT_FASTSD], frame, 8, offy + rowh*optcnt, 224);
     draw_central_text(msgs[lang_id][use_slowld ? MSG_KNOB_DISABLED : MSG_KNOB_ENABLED], frame, colx, offy + rowh*optcnt++);
   }
 
   #ifdef SUPPORT_NORGAMES
-  if (optnum++ >= baseopt && optcnt < maxrows) {
+  if (SettVerifyNOR < SettMAX && optnum++ >= baseopt && optcnt < maxrows) {
     draw_text_ovf(msgs[lang_id][MSG_SETT_VERNOR], frame, 8, offy + rowh*optcnt, 224);
     draw_central_text(msgs[lang_id][use_verify_nor ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, colx, offy + rowh*optcnt++);
   }
@@ -1868,17 +1966,17 @@ void render_settings(volatile uint8_t *frame) {
     draw_central_text(tmp, frame, colx, offy + rowh*optcnt++);
   }
 
-  if (optnum++ >= baseopt && optcnt < maxrows) {
+  if (DefsLoadPol < SettMAX && optnum++ >= baseopt && optcnt < maxrows) {
     draw_text_ovf(msgs[lang_id][MSG_LOADER_LOADP], frame, 8, offy + rowh*optcnt, 224);
     draw_central_text(msgs[lang_id][MSG_DEF_LOADP0 + (autoload_default ^ 1)], frame, colx, offy + rowh*optcnt++);
   }
 
-  if (optnum++ >= baseopt && optcnt < maxrows) {
+  if (DefsSavePol < SettMAX && optnum++ >= baseopt && optcnt < maxrows) {
     draw_text_ovf(msgs[lang_id][MSG_LOADER_SAVEP], frame, 8, offy + rowh*optcnt, 224);
     draw_central_text(msgs[lang_id][autosave_default ? MSG_DEF_SAVEP0 : MSG_DEF_SAVEP1], frame, colx, offy + rowh*optcnt++);
   }
 
-  if (optnum++ >= baseopt && optcnt < maxrows) {
+  if (DefsPrefDS < SettMAX && optnum++ >= baseopt && optcnt < maxrows) {
     draw_text_ovf(msgs[lang_id][MSG_LOADER_PREFDS], frame, 8, offy + rowh*optcnt, 224);
     draw_central_text(msgs[lang_id][autosave_prefer_ds ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, colx, offy + rowh*optcnt++);
   }
@@ -1973,7 +2071,12 @@ void render_info(volatile uint8_t *frame) {
     draw_central_text("by davidgf", frame, 120, 70);
     npf_snprintf(tmp, sizeof(tmp), "Version %lu.%lu (%08lx)", vmaj, vmin, gitver);
     draw_central_text(tmp, frame, 120, 95);
+    #ifdef EZFLASH_OMEGA
+    npf_snprintf(tmp, sizeof(tmp), FW_FLAVOUR " variant (cart firmware %u)", ez_fpga_version());
+    draw_central_text(tmp, frame, 120, 114);
+    #else
     draw_central_text(FW_FLAVOUR " variant", frame, 120, 114);
+    #endif
     break;
   case 1:
     draw_central_text("Flash info", frame, 120, 70);
@@ -2013,13 +2116,25 @@ void render_info(volatile uint8_t *frame) {
 
   // Flashing info
   dma_memset16(&frame[138*SCREEN_WIDTH], dup8(FG_COLOR), SCREEN_WIDTH*22/2);
-  draw_text_ovf_rotate(enable_flashing ? msgs[lang_id][MSG_FWUP_ENABLED] : msgs[lang_id][MSG_FWUP_HOTKEY], frame,
+  #ifdef EZFLASH_OMEGA
+  #define FWUP_STATUS_MSG  "Hold R at power-on to install a kernel"
+  #else
+  #define FWUP_STATUS_MSG  (enable_flashing ? msgs[lang_id][MSG_FWUP_ENABLED] : msgs[lang_id][MSG_FWUP_HOTKEY])
+  #endif
+  draw_text_ovf_rotate(FWUP_STATUS_MSG, frame,
                        4, 141, SCREEN_WIDTH - 8, &smenu.anim_state);
 }
 
 void render_tools(volatile uint8_t *frame) {
   for (unsigned i = 0; i < ToolsMAX; i++)
+    #ifdef EZFLASH_OMEGA
+    draw_text_ovf(i == ToolsBatteryTest ? "Clock battery test" :
+                  i == ToolsSDBench     ? msgs[lang_id][MSG_TOOLS3_BENCH] :
+                  i == ToolsFlashBak    ? "Kernel backup" :
+                                          "Erase NOR games", frame, 22, 26 + 22 * i, 144);
+    #else
     draw_text_ovf(msgs[lang_id][MSG_TOOLS0_SDRAM + i], frame, 22, 26 + 22 * i, 144);
+    #endif
 
   smenu.anim_state = (smenu.anim_state + 1) & 255;
   draw_central_text("▸", frame, 11 + (smenu.anim_state >> 6), 26 + 22 * smenu.tools.selector);
@@ -2282,7 +2397,7 @@ static void keypress_popup_loadgba(unsigned newkeys) {
           spop.p.load.l.sram_load_type = (spop.p.load.l.sram_load_type + SaveLoadDSCNT - 1) % SaveLoadDSCNT;
       } else {
         if (spop.selector == GBALdSetLoadP)
-          spop.p.load.l.sram_load_type = (spop.p.load.l.sram_load_type + SaveLoadCNT - 1) % SaveLoadCNT;
+          spop.p.load.l.sram_load_type = CYCLE_LOAD_POLICY(spop.p.load.l.sram_load_type, SaveLoadCNT - 1);
         else if (spop.selector == GBALdSetSaveP)
           spop.p.load.l.sram_save_type = (spop.p.load.l.sram_save_type + SaveCNT - 1) % SaveCNT;
       }
@@ -2318,7 +2433,7 @@ static void keypress_popup_loadgba(unsigned newkeys) {
       spop.p.load.l.sram_load_type = SaveLoadSav;
     // If no .sav is available, do not allow that option!
     if (spop.p.load.l.sram_load_type == SaveLoadSav && !spop.p.load.l.savefile_found)
-      spop.p.load.l.sram_load_type = spop.p.load.i.use_dsaving ? SaveLoadReset : SaveLoadDisable;
+      spop.p.load.l.sram_load_type = (IS_OMEGA || spop.p.load.i.use_dsaving) ? SaveLoadReset : SaveLoadDisable;
   }
   if (newkeys & KEY_BUTTRIGHT) {
     if (spop.submenu == GbaLoadPopLoadS) {
@@ -2329,7 +2444,7 @@ static void keypress_popup_loadgba(unsigned newkeys) {
           spop.p.load.l.sram_load_type = (spop.p.load.l.sram_load_type + 1) % SaveLoadDSCNT;
       } else {
         if (spop.selector == GBALdSetLoadP)
-          spop.p.load.l.sram_load_type = (spop.p.load.l.sram_load_type + 1) % SaveLoadCNT;
+          spop.p.load.l.sram_load_type = CYCLE_LOAD_POLICY(spop.p.load.l.sram_load_type, 1);
         else if (spop.selector == GBALdSetSaveP)
           spop.p.load.l.sram_save_type = (spop.p.load.l.sram_save_type + 1) % SaveCNT;
       }
@@ -2422,6 +2537,20 @@ static void keypress_popup_loadgba(unsigned newkeys) {
       EnumSavetype st = p ? p->save_mode : SaveTypeNone;
 
       // Prepare the savegame (load and store stuff, directsave...)
+      #ifdef EZFLASH_OMEGA
+      unsigned lerr = ez_launch_gba(spop.p.load.i.romfn, spop.p.load.i.romfs, &spop.p.load.i.romh, p,
+                    spop.p.load.l.savefn, spop.p.load.l.sram_load_type,
+                    spop.p.load.l.sram_save_type,
+                    spop.p.load.i.rtc_patch_enabled ? &(t_rtc_info){
+                      .timestamp = spop.p.load.l.rtcval, .ts_step = rtcspeed_default } : NULL,
+                    spop.p.load.i.ingame_menu_enabled,
+                    spop.p.load.l.use_cheats ? spop.p.load.l.cheats_size : 0,
+                    loadrom_progress);
+      spop.alert_msg = (lerr == ERR_NO_PAYLOAD_SPACE) ? "No space for the in-game menu"
+                                                    : msgs[lang_id][MSG_ERR_SAVEPR];
+      return;
+      #endif
+
       t_dirsave_info dsinfo;
       unsigned errsave = prepare_savegame(
         spop.p.load.l.sram_load_type, spop.p.load.l.sram_save_type,
@@ -2551,6 +2680,17 @@ static void keypress_popup_norwrite(unsigned newkeys) {
     if (newkeys & KEY_BUTTA) {
       // Check whether we have enough space.
       unsigned blkcnt = (spop.p.norwr.i.romfs + NOR_BLOCK_SIZE - 1) / NOR_BLOCK_SIZE;
+      #ifdef EZFLASH_OMEGA
+      blkcnt = DIV_ROUND_UP(ez_effective_romsize(spop.p.norwr.i.romh.gcode, spop.p.norwr.i.romfs), NOR_BLOCK_SIZE);
+      if (!flashinfo.size) {
+        spop.alert_msg = "Unknown NOR chip";
+        return;
+      }
+      if (ez_nor_foreign()) {
+        spop.alert_msg = "Erase EZ-Flash games first!";
+        return;
+      }
+      #endif
       if (smenu.fbrowser.freeblks < blkcnt || smenu.fbrowser.maxentries + 1 >= FLASHG_MAXFN_CNT)
         spop.alert_msg = msgs[lang_id][MSG_ERR_NORSPC];
       else {
@@ -2572,6 +2712,15 @@ static void keypress_popup_norwrite(unsigned newkeys) {
         memset(&ne.blkmap, 0, sizeof(ne.blkmap));
         strbcpy(ne.game_name, info->romfn, sizeof(ne.game_name));
 
+        #ifdef EZFLASH_OMEGA
+        if (!ez_nor_allocate(ne.blkmap, blkcnt, (t_reg_entry*)&sdr_state->nordata)) {
+          spop.alert_msg = msgs[lang_id][MSG_ERR_NORSPC];
+          return;
+        }
+        unsigned errc = ez_nor_write_game(info->romfn, info->romfs, &info->romh, p,
+                                          info->rtc_patch_enabled, ne.blkmap[0], blkcnt,
+                                          &ne.gattrs, loadrom_progress);
+        #else
         flashmgr_allocate_blocks(ne.blkmap, blkcnt, (t_reg_entry*)&sdr_state->nordata);
 
         // Go ahead and start the flasher-loader with patching support.
@@ -2580,6 +2729,7 @@ static void keypress_popup_norwrite(unsigned newkeys) {
                                       info->rtc_patch_enabled,
                                       ne.blkmap, loadrom_progress,
                                       sdr_state->scratch, scratch_mem_size);
+        #endif
         if (errc)
           spop.alert_msg = msgs[lang_id][errc == ERR_LOAD_BADROM ? MSG_ERR_READ : MSG_ERR_NORUPD];
         else {
@@ -2620,7 +2770,7 @@ static void keypress_popup_norload(unsigned newkeys) {
           spop.p.norld.l.sram_load_type = (spop.p.norld.l.sram_load_type + SaveLoadDSCNT - 1) % SaveLoadDSCNT;
       } else {
         if (spop.selector == GBALdSetLoadP)
-          spop.p.norld.l.sram_load_type = (spop.p.norld.l.sram_load_type + SaveLoadCNT - 1) % SaveLoadCNT;
+          spop.p.norld.l.sram_load_type = CYCLE_LOAD_POLICY(spop.p.norld.l.sram_load_type, SaveLoadCNT - 1);
         else if (spop.selector == GBALdSetSaveP)
           spop.p.norld.l.sram_save_type = (spop.p.norld.l.sram_save_type + SaveCNT - 1) % SaveCNT;
       }
@@ -2637,7 +2787,7 @@ static void keypress_popup_norload(unsigned newkeys) {
       spop.p.norld.l.sram_load_type = SaveLoadSav;
     // If no .sav is available, do not allow that option!
     if (spop.p.norld.l.sram_load_type == SaveLoadSav && !spop.p.norld.l.savefile_found)
-      spop.p.norld.l.sram_load_type = uses_dsave ? SaveLoadReset : SaveLoadDisable;
+      spop.p.norld.l.sram_load_type = (IS_OMEGA || uses_dsave) ? SaveLoadReset : SaveLoadDisable;
   }
   if (newkeys & KEY_BUTTRIGHT) {
     if (spop.submenu == GbaNorLoad) {
@@ -2648,7 +2798,7 @@ static void keypress_popup_norload(unsigned newkeys) {
           spop.p.norld.l.sram_load_type = (spop.p.norld.l.sram_load_type + 1) % SaveLoadDSCNT;
       } else {
         if (spop.selector == GBALdSetLoadP)
-          spop.p.norld.l.sram_load_type = (spop.p.norld.l.sram_load_type + 1) % SaveLoadCNT;
+          spop.p.norld.l.sram_load_type = CYCLE_LOAD_POLICY(spop.p.norld.l.sram_load_type, 1);
         else if (spop.selector == GBALdSetSaveP)
           spop.p.norld.l.sram_save_type = (spop.p.norld.l.sram_save_type + 1) % SaveCNT;
       }
@@ -2680,6 +2830,18 @@ static void keypress_popup_norload(unsigned newkeys) {
       bool uses_igm   = e->gattrs & GATTR_IGM;
       bool uses_rtc   = e->gattrs & GATTR_RTC;
 
+      #ifdef EZFLASH_OMEGA
+      if (recent_menu)
+        insert_recent_flush(e->game_name, FLAG_RECENT_NOR);
+      ez_launch_nor((uint8_t*)&e->gamecode, e->blkmap[0], e->numblks, GET_GATTR_SAVEM(e->gattrs),
+                    e->gattrs & GATTR_EZMANUALSAVE, spop.p.norld.l.savefn,
+                    spop.p.norld.l.sram_load_type, spop.p.norld.l.sram_save_type,
+                    uses_rtc ? &(t_rtc_info){
+                      .timestamp = spop.p.norld.l.rtcval, .ts_step = rtcspeed_default } : NULL);
+      (void)st; (void)uses_dsave; (void)uses_igm;
+      spop.alert_msg = msgs[lang_id][MSG_ERR_SAVEPR];
+      #else
+
       t_dirsave_info dsinfo;
       unsigned errsave = prepare_savegame(
         spop.p.norld.l.sram_load_type, spop.p.norld.l.sram_save_type,
@@ -2709,6 +2871,7 @@ static void keypress_popup_norload(unsigned newkeys) {
         uses_rtc ? &rtci : NULL,
         uses_igm,
         spop.p.norld.l.use_cheats ? spop.p.norld.l.cheats_size : 0);
+      #endif
     }
     else if (spop.selector == GBALdRemember) {
       // Save settings to disk now!
@@ -3118,11 +3281,31 @@ static void keypress_menu_uisettings(unsigned newkeys) {
     browser_reload_filter();
 }
 
+#ifdef EZFLASH_OMEGA
+static void ez_clock_popup(bool check) {
+  if (check) {
+    spop.qpop.message = ez_clock_check();
+    spop.qpop.default_button = "OK";
+    spop.qpop.confirm_button = "Check again";
+    spop.qpop.option = 0;
+    spop.qpop.callback = ez_clock_popup;
+    spop.qpop.clear_popup_ok = false;
+  }
+}
+#endif
+
 static void keypress_menu_tools(unsigned newkeys) {
   if (newkeys & KEY_BUTTUP)
     smenu.tools.selector = MAX(0, smenu.tools.selector - 1);
   if (newkeys & KEY_BUTTDOWN)
     smenu.tools.selector = MIN(ToolsMAX - 1, smenu.tools.selector + 1);
+
+  #ifdef EZFLASH_OMEGA
+  if ((newkeys & KEY_BUTTA) && smenu.tools.selector == ToolsBatteryTest) {
+    ez_clock_popup(true);
+    return;
+  }
+  #endif
 
   if (newkeys & KEY_BUTTA) {
     if (smenu.tools.selector == ToolsSDRAMTest) {
@@ -3165,7 +3348,12 @@ static void keypress_menu_tools(unsigned newkeys) {
     }
     else if (smenu.tools.selector == ToolsFlashBak) {
       // Backup the flash contents to a file.
+      #ifdef EZFLASH_OMEGA
+      char kfn[64];
+      if (ez_backup_kernel(kfn, loadrom_progress))
+      #else
       if (dump_flashmem_backup())
+      #endif
         spop.alert_msg = msgs[lang_id][MSG_FLASH_READOK];
       else
         spop.alert_msg = msgs[lang_id][MSG_ERR_GENERIC];
@@ -3177,7 +3365,11 @@ static void keypress_menu_tools(unsigned newkeys) {
       void flash_clear_callback(bool confirm) {
         if (confirm) {
           // Delete all metadata (data is not really wiped, takes too long)
+          #ifdef EZFLASH_OMEGA
+          if (ez_nor_wipe())
+          #else
           if (flashmgr_wipe(ROM_FLASHMETA_ADDR, FLASH_METADATA_SIZE))
+          #endif
             spop.alert_msg = msgs[lang_id][MSG_NOR_CLOK];
           else
             spop.alert_msg = msgs[lang_id][MSG_ERR_NORUPD];
@@ -3186,7 +3378,7 @@ static void keypress_menu_tools(unsigned newkeys) {
         }
       }
       // Prompt the user for clearing the memory.
-      spop.qpop.message = msgs[lang_id][MSG_Q6_CLRNOR];
+      spop.qpop.message = IS_OMEGA ? "Erase all the games stored in NOR? The kernel is not affected" : msgs[lang_id][MSG_Q6_CLRNOR];
       spop.qpop.default_button = msgs[lang_id][MSG_Q_NO];
       spop.qpop.confirm_button = msgs[lang_id][MSG_Q_YES];
       spop.qpop.option = 0;
@@ -3199,9 +3391,11 @@ static void keypress_menu_tools(unsigned newkeys) {
 
 static void keypress_menu_info(unsigned newkeys) {
   if (newkeys & KEY_BUTTA)
-    smenu.info.selector = (smenu.info.selector + 1) % 4;
+    smenu.info.selector = (smenu.info.selector + 1) % (IS_OMEGA ? 3 : 4);   // No SD card info in the Omega
+  #ifndef EZFLASH_OMEGA
   if ((curr_pressed_keys() & FLASH_UNLOCK_KEYS) == FLASH_UNLOCK_KEYS)
     enable_flashing = true;
+  #endif
 }
 
 
@@ -3221,6 +3415,11 @@ void menu_keypress(unsigned newkeys) {
       if (spop.qpop.callback) {
         if (spop.qpop.option && spop.qpop.clear_popup_ok)
           spop.pop_num = POPUP_NONE;
+        #ifdef EZFLASH_OMEGA
+        spop.qpop.message = NULL;   // So that callbacks can prompt again.
+        spop.qpop.callback(spop.qpop.option);
+        return;
+        #endif
         spop.qpop.callback(spop.qpop.option);
       }
       spop.qpop.message = NULL;   // Exit the modal dialog.
