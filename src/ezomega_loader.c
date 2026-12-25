@@ -350,10 +350,10 @@ static uint32_t find_embed_space(
   return size;
 }
 
-// The last bytes are not visible if the EEPROM is mapped there.
+// The last 256 bytes are not visible if the EEPROM is mapped there.
 static uint32_t visible_romsize(uint8_t mode) {
   return uses_upper_eeprom(mode) ? 16*1024*1024 :
-         mode == EZSAVE_EEPROM64K_BIG ? MAX_GBA_ROM_SIZE - 64*1024 : MAX_GBA_ROM_SIZE;
+         mode == EZSAVE_EEPROM64K_BIG ? MAX_GBA_ROM_SIZE - 1024 : MAX_GBA_ROM_SIZE;
 }
 
 NOINLINE
