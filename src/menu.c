@@ -146,6 +146,9 @@ enum {
 enum {
   SettTitle1 = 0,
   SettHotkey,
+  #ifdef EZFLASH_OMEGA
+  SettSleepKey,
+  #endif
   SettBootType,
   SettFastSD,
   #ifndef EZFLASH_OMEGA
@@ -210,11 +213,12 @@ enum {
   GBALdRemember  = 4,
 
   #ifdef EZFLASH_OMEGA
-  GBAPatchCNT  = 4,
+  GBAPatchCNT  = 5,
   GBALoadPatch = 0,
-  GBAInGameMen = 1,
-  GBARTCPatch  = 2,
-  GBAPatchGen  = 3,
+  GBASaveType  = 1,
+  GBAInGameMen = 2,
+  GBARTCPatch  = 3,
+  GBAPatchGen  = 4,
   GBASavePatch = 99,       // Not available: save patches are not needed
   #else
   GBAPatchCNT  = 5,
@@ -269,6 +273,7 @@ typedef struct {
   bool rtc_patch_enabled;             // Patch for RTC workarounds.
   #ifdef EZFLASH_OMEGA
   uint32_t blankoff;                  // Offset of some unused area in the ROM (or zero)
+  uint8_t save_type;                  // Zero for automatic, EnumSavetype (plus one) otherwise
   #endif
 } t_load_gba_info;
 
@@ -642,7 +647,24 @@ static const t_patch * get_game_patch(const t_load_gba_info *info) {
          info->patch_type == PatchEngine   && info->patches_cache_found ? &info->patches_cache : NULL;
 }
 
+// Save type to be used, negative if it's unknown.
+static int get_save_type(const t_load_gba_info *info) {
+  const t_patch *p = get_game_patch(info);
+  #ifdef EZFLASH_OMEGA
+  if (info->save_type)
+    return info->save_type - 1;
+  #endif
+  return p ? p->save_mode : -1;
+}
+
 #ifdef EZFLASH_OMEGA
+#define SAVETYPE_CNT      (SaveTypeFlash1024K + 2)       // Includes automatic
+
+static void set_save_type(t_load_gba_info *info, unsigned type) {
+  info->save_type = type;
+  ez_forced_savetype = (int)type - 1;
+}
+
 static const t_load_gba_info *fit_info;
 
 static bool menu_fits(unsigned cheats_size) {
@@ -663,7 +685,7 @@ bool ingame_menu_avail_sdram(const t_load_gba_info *info) {
   if (!spop.p.load.l.cheats_size || !menu_fits(0))
     return false;
   // Some big games have very little space, use as many cheats as possible.
-  spop.p.load.l.cheats_size = ez_trim_cheats((uint8_t*)(ROM_FONTBASE_U8 + font_block_size()), spop.p.load.l.cheats_size, menu_fits);
+  spop.p.load.l.cheats_size = ez_trim_cheats((uint8_t*)(ROM_FONTBASE_U8 + font_block_size()), spop.p.load.l.cheats_size, ~0U, menu_fits);
   if (!spop.p.load.l.cheats_size)
     spop.p.load.l.cheats_found = false;
   return true;
@@ -687,8 +709,8 @@ bool ingame_menu_avail_flash(const t_load_gba_info *info) {
   const t_patch *p = get_game_patch(info);
 
   #ifdef EZFLASH_OMEGA
-  uint32_t size, tramp;
-  return p && p->irqh_ops > 0 && ez_find_nor_igm_space(info->romh.gcode, info->romfs, p, info->blankoff, &size, &tramp);
+  t_nor_layout l;
+  return p && p->irqh_ops > 0 && ez_find_nor_igm_space(NULL, info->romh.gcode, info->romfs, p, info->blankoff, 0, &l);
   #endif
 
   // Checks if the ROM is small enough so the last 4MiB block can be remapped.
@@ -802,11 +824,23 @@ static bool prepare_gba_info(
 
   #ifdef EZFLASH_OMEGA
   info->blankoff = ez_rom_blankspace(fn, fs);
+  set_save_type(info, st->save_type);
+  if (load_sdram)
+    spop.p.load.l.cheats_size = 0;     // Not loaded yet
   #endif
 
   // Fill defaults as requested if possible.
   bool allowds = load_sdram ? dirsav_avail_sdram(info) : dirsav_avail_flash(info);
   bool allowigm = load_sdram ? ingame_menu_avail_sdram(info) : ingame_menu_avail_flash(info);
+
+  #ifdef EZFLASH_OMEGA
+  // Try harder, look for any unused space in the ROM.
+  const t_patch *p = get_game_patch(info);
+  if (st->use_igm && !allowigm && !info->blankoff && p && p->irqh_ops) {
+    info->blankoff = ez_scan_blankspace(fn, fs, &info->romh, loadrom_progress);
+    allowigm = load_sdram ? ingame_menu_avail_sdram(info) : ingame_menu_avail_flash(info);
+  }
+  #endif
 
   info->rtc_patch_enabled = st->use_rtc && rtcemu_avail(info);
   info->use_dsaving = st->use_dsaving && allowds;
@@ -823,7 +857,8 @@ static void prepare_gba_cheats(const char *gcode, uint8_t ver, t_load_gba_lcfg *
     #ifdef EZFLASH_OMEGA
     // Load the cheats to the ROM area, just after the font pack.
     const int cheatsz = ez_find_cheats(fn, gcode, ver, data->cheatsfn, sizeof(data->cheatsfn),
-                                       (uint8_t*)(ROM_FONTBASE_U8 + font_block_size()), 1536*1024 - font_block_size());
+                                       (uint8_t*)(ROM_FONTBASE_U8 + font_block_size()),
+                                       1536*1024 - EZ_NORCHEATS_MAXSIZE - font_block_size());
     data->cheats_found = cheatsz > 0;
     data->cheats_size = MAX(cheatsz, 0);
     #else
@@ -961,6 +996,10 @@ static void browser_open_gba(const char *fn, uint32_t fs, bool prompt_patchgen) 
       // What if the game doesn't have a save method? Select sane defaults.
       const t_patch *p = get_game_patch(&spop.p.load.i);
       bool game_no_save = (p && p->save_mode == SaveTypeNone) || issfw;
+      #ifdef EZFLASH_OMEGA
+      if (ld_sett.save_type)
+        game_no_save = ld_sett.save_type - 1 == SaveTypeNone;
+      #endif
 
       // Attempt to find a cheat file if cheats are enabled.
       prepare_gba_cheats((char*)&rmh->gcode[0], rmh->version, &spop.p.load.l, fn, lh_sett.use_cheats);
@@ -1691,6 +1730,13 @@ static const char *render_gbarom_patching(volatile uint8_t *frame, const t_load_
   draw_text_ovf(msgs[lang_id][MSG_LOADER_SAVET], frame, 12, 62, 224);
   draw_central_text(msgs[lang_id][MSG_LOADER_ST0 + (info->use_dsaving ? 0 : 1)], frame, 170, 62);
   #endif
+  #ifdef EZFLASH_OMEGA
+  static const char *const stypes[SAVETYPE_CNT] = {
+    "< Automatic >", "< None >", "< SRAM 32KB >", "< EEPROM 0.5KB >", "< EEPROM 8KB >", "< Flash 64KB >", "< Flash 128KB >"
+  };
+  draw_text_ovf("Save type", frame, 12, 62, 224);
+  draw_central_text(stypes[info->save_type], frame, 170, 62);
+  #endif
   const unsigned igmy = 44 + 18 * GBAInGameMen, rtcy = 44 + 18 * GBARTCPatch, geny = 44 + 18 * GBAPatchGen;
   draw_text_ovf(msgs[lang_id][MSG_LOADER_MENU], frame, 12, igmy, 224);
   draw_central_text(msgs[lang_id][info->ingame_menu_enabled ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, 170, igmy);
@@ -1702,6 +1748,9 @@ static const char *render_gbarom_patching(volatile uint8_t *frame, const t_load_
   draw_central_text("▸", frame, 170, geny);
 
   return (selector == GBALoadPatch) ? msgs[lang_id][MSG_PATCH_TYPE_I0 + info->patch_type] :
+         #ifdef EZFLASH_OMEGA
+         (selector == GBASaveType)  ? "Change it only if saving fails" :
+         #endif
          (selector == GBASavePatch) ? msgs[lang_id][MSG_LOADER_ST_I0 + (info->use_dsaving ? 0 : 1)] :
          (selector == GBAInGameMen) ? msgs[lang_id][MSG_INGAME_I] :
          (selector == GBARTCPatch)  ? msgs[lang_id][MSG_PATCHRTC_I] :
@@ -1754,12 +1803,11 @@ void render_gba_load_popup(volatile uint8_t *frame) {
   draw_rightj_text("⯈", frame, SCREEN_WIDTH - 10, 23);
 
   const t_load_gba_info *info = &spop.p.load.i;
-  const t_patch *p = get_game_patch(info);
   const char *ht = NULL;
   switch (spop.submenu) {
   case GbaLoadPopInfo:
     render_gbarom_info(frame, info->romfn, is_superfw(&info->romh), info->gcode,
-                       info->romh.version, p ? p->save_mode : -1);
+                       info->romh.version, get_save_type(info));
     draw_central_text(msgs[lang_id][MSG_LOAD_GBA], frame, 120, 134);
     break;
   case GbaLoadPopLoadS:
@@ -1822,9 +1870,8 @@ void render_gba_norwrite(volatile uint8_t *frame) {
 
   if (spop.submenu == GbaLoadPopInfo) {
     const t_load_gba_info *info = &spop.p.norwr.i;
-    const t_patch *p = get_game_patch(info);
     render_gbarom_info(frame, info->romfn, is_superfw(&info->romh),
-                       info->gcode, info->romh.version, p ? p->save_mode : -1);
+                       info->gcode, info->romh.version, get_save_type(info));
     draw_central_text(msgs[lang_id][MSG_NOR_WRITE], frame, 120, 134);
   } else {
     const char *ht = render_gbarom_patching(frame, &spop.p.norwr.i, spop.selector);
@@ -1952,6 +1999,15 @@ void render_settings(volatile uint8_t *frame) {
     draw_text_ovf(msgs[lang_id][MSG_SETT_HOTK], frame, 8, offy + rowh*optcnt, 224);
     draw_central_text(tmp, frame, colx, offy + rowh*optcnt++);
   }
+
+  #ifdef EZFLASH_OMEGA
+  if (optnum++ >= baseopt && optcnt < maxrows) {
+    // It's not possible to use the same combo for both
+    npf_snprintf(tmp, sizeof(tmp), "< %s >", sleep_combo ? hotkey_list[sleep_combo - 1].cname : "Disabled");
+    draw_text_ovf("Sleep Hot-key", frame, 8, offy + rowh*optcnt, 224);
+    draw_central_text(tmp, frame, colx, offy + rowh*optcnt++);
+  }
+  #endif
 
   if (optnum++ >= baseopt && optcnt < maxrows) {
     draw_text_ovf(msgs[lang_id][MSG_SETT_BOOT], frame, 8, offy + rowh*optcnt, 224);
@@ -2603,6 +2659,16 @@ static void keypress_popup_loadgba(unsigned newkeys) {
       spop.p.load.l.sram_load_type = SaveLoadReset;
   }
 
+  #ifdef EZFLASH_OMEGA
+  if ((newkeys & (KEY_BUTTLEFT | KEY_BUTTRIGHT)) && spop.submenu == GbaLoadPopPatch && spop.selector == GBASaveType) {
+    set_save_type(&spop.p.load.i, (spop.p.load.i.save_type + ((newkeys & KEY_BUTTRIGHT) ? 1 : SAVETYPE_CNT - 1)) % SAVETYPE_CNT);
+    // The previous type might have changed the defaults
+    const bool no_save = get_save_type(&spop.p.load.i) == SaveTypeNone;
+    spop.p.load.l.sram_load_type = spop.p.load.l.savefile_found && !no_save && autoload_default ? SaveLoadSav : SaveLoadReset;
+    spop.p.load.l.sram_save_type = autosave_default && !no_save ? SaveReboot : SaveDisable;
+  }
+  #endif
+
   // Disable ingame-menu if not available.
   if (!ingame_menu_avail_sdram(&spop.p.load.i))
     spop.p.load.i.ingame_menu_enabled = false;
@@ -2637,7 +2703,10 @@ static void keypress_popup_loadgba(unsigned newkeys) {
         .patch_policy = spop.p.load.i.patch_type,
         .use_igm = spop.p.load.i.ingame_menu_enabled,
         .use_rtc = spop.p.load.i.rtc_patch_enabled,
-        .use_dsaving = spop.p.load.i.use_dsaving
+        .use_dsaving = spop.p.load.i.use_dsaving,
+        #ifdef EZFLASH_OMEGA
+        .save_type = spop.p.load.i.save_type
+        #endif
       };
       t_rom_launch_settings lh_sett = {
         .use_cheats = spop.p.load.l.use_cheats,
@@ -2666,7 +2735,8 @@ static void keypress_popup_loadgba(unsigned newkeys) {
                     spop.p.load.i.ingame_menu_enabled, spop.p.load.i.blankoff,
                     spop.p.load.l.use_cheats ? spop.p.load.l.cheats_size : 0,
                     loadrom_progress);
-      spop.alert_msg = (lerr == ERR_NO_PAYLOAD_SPACE) ? "No space for the in-game menu"
+      spop.alert_msg = (lerr == ERR_NO_PAYLOAD_SPACE) ? "No space for the in-game menu" :
+                       (lerr == ERR_FLASH_OP)         ? "Could not write the in-game menu to NOR"
                                                     : msgs[lang_id][MSG_ERR_SAVEPR];
       return;
       #endif
@@ -2765,6 +2835,11 @@ static void keypress_popup_norwrite(unsigned newkeys) {
         spop.p.norwr.i.use_dsaving = !spop.p.norwr.i.use_dsaving;
       else if (spop.selector == GBARTCPatch)
         spop.p.norwr.i.rtc_patch_enabled = !spop.p.norwr.i.rtc_patch_enabled;
+      #ifdef EZFLASH_OMEGA
+      else if (spop.selector == GBASaveType)
+        set_save_type(&spop.p.norwr.i, (spop.p.norwr.i.save_type +
+                                        ((newkeys & KEY_BUTTRIGHT) ? 1 : SAVETYPE_CNT - 1)) % SAVETYPE_CNT);
+      #endif
     }
 
     if (newkeys & KEY_BUTTLEFT) {
@@ -2801,12 +2876,29 @@ static void keypress_popup_norwrite(unsigned newkeys) {
       // Check whether we have enough space.
       unsigned blkcnt = (spop.p.norwr.i.romfs + NOR_BLOCK_SIZE - 1) / NOR_BLOCK_SIZE;
       #ifdef EZFLASH_OMEGA
-      uint32_t norsize = ez_effective_romsize(spop.p.norwr.i.romh.gcode, spop.p.norwr.i.romfs), trampoff = 0;
-      if (spop.p.norwr.i.ingame_menu_enabled &&
-          !ez_find_nor_igm_space(spop.p.norwr.i.romh.gcode, spop.p.norwr.i.romfs, get_game_patch(&spop.p.norwr.i),
-                                 spop.p.norwr.i.blankoff, &norsize, &trampoff))
-        spop.p.norwr.i.ingame_menu_enabled = false;
-      blkcnt = DIV_ROUND_UP(norsize, NOR_BLOCK_SIZE);
+      t_nor_layout layout = {
+        .romsize = ez_effective_romsize(spop.p.norwr.i.romh.gcode, spop.p.norwr.i.romfs)
+      };
+      uint8_t *cheats = (uint8_t*)(ROM_FONTBASE_U8 + font_block_size());
+      uint32_t *cheatblk = NULL;
+      if (spop.p.norwr.i.ingame_menu_enabled) {
+        // Cheats must be written along with the game.
+        const t_load_gba_info *info = &spop.p.norwr.i;
+        char cheatsfn[MAX_FN_LEN];
+        int cheatsz = !enable_cheats ? 0 :
+          ez_find_cheats(info->romfn, (char*)info->romh.gcode, info->romh.version, cheatsfn, sizeof(cheatsfn), cheats,
+                         1536*1024 - EZ_NORCHEATS_MAXSIZE - font_block_size());
+        cheatsz = MAX(cheatsz, 0);
+        const unsigned blksize = ez_norcheats_build(cheats, cheatsz, NULL, EZ_NORCHEATS_MAXSIZE);
+        if (!ez_find_nor_igm_space(info->romfn, info->romh.gcode, info->romfs, get_game_patch(info), info->blankoff,
+                                   blksize, &layout))
+          spop.p.norwr.i.ingame_menu_enabled = false;
+        else {
+          cheatblk = (uint32_t*)&cheats[cheatsz];
+          layout.cheatsize = ez_norcheats_build(cheats, cheatsz, cheatblk, layout.cheatsize);
+        }
+      }
+      blkcnt = DIV_ROUND_UP(layout.romsize, NOR_BLOCK_SIZE);
       if (!flashinfo.size) {
         spop.alert_msg = "Unknown NOR chip";
         return;
@@ -2834,6 +2926,10 @@ static void keypress_popup_norwrite(unsigned newkeys) {
           .bnoffset = (uint8_t)(file_basename(info->romfn) - info->romfn),
           .entry_addr = ROM_ENTRYPOINT(info->romh)
         };
+        #ifdef EZFLASH_OMEGA
+        if (info->save_type)
+          ne.gattrs = (ne.gattrs & ~GATTR_SAVETYPE_MSK) | GATTR_EZSAVETYPE | (info->save_type - 1);
+        #endif
         memset(&ne.blkmap, 0, sizeof(ne.blkmap));
         strbcpy(ne.game_name, info->romfn, sizeof(ne.game_name));
 
@@ -2843,7 +2939,7 @@ static void keypress_popup_norwrite(unsigned newkeys) {
           return;
         }
         unsigned errc = ez_nor_write_game(info->romfn, info->romfs, &info->romh, p,
-                                          info->rtc_patch_enabled, norsize, trampoff, ne.blkmap[0], blkcnt,
+                                          info->rtc_patch_enabled, &layout, cheatblk, ne.blkmap[0], blkcnt,
                                           &ne.gattrs, loadrom_progress);
         #else
         flashmgr_allocate_blocks(ne.blkmap, blkcnt, (t_reg_entry*)&sdr_state->nordata);
@@ -2958,6 +3054,7 @@ static void keypress_popup_norload(unsigned newkeys) {
       #ifdef EZFLASH_OMEGA
       if (recent_menu)
         insert_recent_flush(e->game_name, FLAG_RECENT_NOR);
+      ez_forced_savetype = (e->gattrs & GATTR_EZSAVETYPE) ? GET_GATTR_SAVEM(e->gattrs) : -1;
       ez_launch_nor(e->game_name, uses_igm, spop.p.norld.l.use_cheats ? spop.p.norld.l.cheats_size : 0, (uint8_t*)&e->gamecode, e->blkmap[0], e->numblks, GET_GATTR_SAVEM(e->gattrs),
                     e->gattrs & GATTR_EZMANUALSAVE, spop.p.norld.l.savefn,
                     spop.p.norld.l.sram_load_type, spop.p.norld.l.sram_save_type,
@@ -3283,6 +3380,18 @@ static void keypress_menu_settings(unsigned newkeys) {
     smenu.set.selector = MAX(0, smenu.set.selector - 1);
   if (newkeys & KEY_BUTTDOWN)
     smenu.set.selector = MIN(SettMAX - 1, smenu.set.selector + 1);
+  #ifdef EZFLASH_OMEGA
+  if ((newkeys & (KEY_BUTTLEFT | KEY_BUTTRIGHT)) && (smenu.set.selector == SettSleepKey || smenu.set.selector == SettHotkey)) {
+    const unsigned step = (newkeys & KEY_BUTTRIGHT) ? 1 : hotkey_listcnt;
+    do {
+      if (smenu.set.selector == SettHotkey)
+        hotkey_combo = (hotkey_combo + ((newkeys & KEY_BUTTRIGHT) ? 1 : hotkey_listcnt - 1)) % hotkey_listcnt;
+      else
+        sleep_combo = (sleep_combo + step) % (hotkey_listcnt + 1);
+    } while (sleep_combo == hotkey_combo + 1);
+    return;
+  }
+  #endif
   if (newkeys & KEY_BUTTLEFT) {
     if (smenu.set.selector == SettHotkey)
       hotkey_combo = (hotkey_combo + hotkey_listcnt - 1) % hotkey_listcnt;

@@ -65,6 +65,9 @@ typedef struct {
   uint32_t omega_tramp_handler;        // Trampoline IRQ handler address (if any)
   uint32_t omega_embed_offset;         // Unused ROM area (PSRAM offset) for active cheats
   uint32_t omega_embed_size;           // Zero if there's none
+  uint32_t omega_sleep_hotkey;         // Key combo for sleep mode (0xFFFF if disabled)
+  uint32_t omega_swap_base;            // Swap code address, if the menu uses memory from the game
+  uint32_t omega_nor_cheats;           // Cheats IRQ handler, for NOR games
 #endif
 } t_igmenu;
 

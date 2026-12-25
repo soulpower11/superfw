@@ -85,7 +85,24 @@ static unsigned savemode_size(uint8_t mode) {
   }
 }
 
+int8_t ez_forced_savetype = -1;
+
+static uint8_t get_savemode(unsigned type, uint32_t fs) {
+  const bool big = fs > 0x1200000;
+  switch (type) {
+  case SaveTypeSRAM:       return EZSAVE_SRAM;
+  case SaveTypeFlash512K:  return EZSAVE_FLASH512K;
+  case SaveTypeFlash1024K: return EZSAVE_FLASH1M;
+  case SaveTypeEEPROM4K:   return big ? EZSAVE_EEPROM64K_BIG : EZSAVE_EEPROM4K;
+  case SaveTypeEEPROM64K:  return big ? EZSAVE_EEPROM64K_BIG : EZSAVE_EEPROM64K;
+  default:                 return EZSAVE_EMU;
+  };
+}
+
 static uint8_t guess_savemode(const uint8_t *gcode, uint32_t fs, const t_patch *ptch) {
+  if (ez_forced_savetype >= 0)
+    return ez_forced_savetype == SaveTypeNone ? EZSAVE_NONE : get_savemode(ez_forced_savetype, fs);
+
   const uint32_t code = gcode[0] | (gcode[1] << 8) | (gcode[2] << 16) | (gcode[3] << 24);
 
   // The vendor table is the best source. Our patches do not need to be precise
@@ -96,17 +113,9 @@ static uint8_t guess_savemode(const uint8_t *gcode, uint32_t fs, const t_patch *
       if (*codes++ == code)
         return ez_savemode_groups[g].mode;
 
-  if (ptch) {
-    switch (ptch->save_mode) {
-    case SaveTypeSRAM:       return EZSAVE_SRAM;
-    case SaveTypeFlash512K:  return EZSAVE_FLASH512K;
-    case SaveTypeFlash1024K: return EZSAVE_FLASH1M;
-    case SaveTypeEEPROM4K:
-    case SaveTypeEEPROM64K:  return fs > 0x1200000 ? EZSAVE_EEPROM64K_BIG : EZSAVE_EEPROM64K;
-    default: break;
-    };
-  }
-  return EZSAVE_EMU;
+  if (!ptch)
+    return EZSAVE_EMU;
+  return get_savemode(ptch->save_mode == SaveTypeEEPROM4K ? SaveTypeEEPROM64K : ptch->save_mode, fs);
 }
 
 // Ensures that the save file exists, has the right size and is contiguous.
@@ -227,6 +236,78 @@ uint32_t ez_rom_blankspace(const char *fn, uint32_t fs) {
   return ret;
 }
 
+// Remembers the results of the scan below.
+#define SPACE_FILEPATH     SUPERFW_DIR "/omega-space.bin"
+typedef struct {
+  uint32_t gcode, size, hash;
+  uint32_t offset;
+} t_space_entry;
+
+// Checks the first sector of every 4KiB to find candidates (that is, 8KiB areas or bigger).
+NOINLINE
+uint32_t ez_scan_blankspace(const char *fn, uint32_t fs, const t_rom_header *hdr, void (*progress)(unsigned, unsigned)) {
+  #define PROBE_SIZE    (4*1024)
+  FIL fd;
+  UINT cnt;
+  t_space_entry e, r;
+  memset(&e, 0, sizeof(e));
+  memcpy(&e.gcode, hdr->gcode, 4);
+  e.size = fs;
+  e.hash = ds_crc16((uint8_t*)hdr, sizeof(*hdr)) | (hdr->version << 16);
+  if (FR_OK == f_open(&fd, SPACE_FILEPATH, FA_READ)) {
+    bool found = false;
+    while (!found && FR_OK == f_read(&fd, &r, sizeof(r), &cnt) && cnt == sizeof(r))
+      found = !memcmp(&r, &e, offsetof(t_space_entry, offset));
+    f_close(&fd);
+    if (found)
+      return r.offset;
+  }
+
+  if (fs < 1024*1024 || FR_OK != f_open(&fd, fn, FA_READ))
+    return 0;
+
+  uint32_t best = 0, start = 0;
+  int prev = -1;
+  bool ok = true;
+  // Never use the last part, some saves are mapped there. Skip the first one too.
+  for (uint32_t off = 64*1024; off < fs - 64*1024 && ok; off += PROBE_SIZE) {
+    uint32_t tmp[512 / 4];
+    if (progress && !(off & 0x3FFFF))
+      progress(off >> 10, fs >> 10);
+    ok = FR_OK == f_lseek(&fd, off) && FR_OK == f_read(&fd, tmp, sizeof(tmp), &cnt) && cnt == sizeof(tmp);
+    int value = !ok ? -1 : tmp[0] == 0xFFFFFFFF ? 0xFF : !tmp[0] ? 0 : -1;
+    for (unsigned i = 1; i < ARRAY_SIZE(tmp) && value >= 0; i++)
+      if (tmp[i] != tmp[0])
+        value = -1;
+    if (value < 0 || value != prev)
+      start = off;
+    prev = value;
+
+    // Zeros could be some actual data, try to find a big area.
+    const uint32_t len = off - start;
+    if (value >= 0 && len >= (value ? 4*1024 : 16*1024)) {
+      const uint32_t score = value ? len * 8 : len;
+      if (score > best) {
+        // Check it completely
+        bool blank = true;
+        for (uint32_t i = start; i < start + 4*1024 && blank; i += 1024)
+          blank = blank_value(&fd, i) == value;
+        if (blank) {
+          best = score;
+          e.offset = start + 1024;     // There is padding before and after it
+        }
+      }
+    }
+  }
+  f_close(&fd);
+
+  if (ok && FR_OK == f_open(&fd, SPACE_FILEPATH, FA_WRITE | FA_OPEN_APPEND)) {
+    f_write(&fd, &e, sizeof(e), &cnt);
+    f_close(&fd);
+  }
+  return e.offset;
+}
+
 // Finds some unused ROM area for the trampoline. Returns zero if there is none.
 static uint32_t find_tramp_space(const uint8_t *gcode, uint32_t fs, uint32_t limit, const t_patch *ptch, uint32_t blankoff) {
   if (ptch && ptch->hole_size) {
@@ -244,13 +325,14 @@ static uint32_t find_tramp_space(const uint8_t *gcode, uint32_t fs, uint32_t lim
 // Finds more unused space, close to the trampoline, for the active cheats.
 NOINLINE
 static uint32_t find_embed_space(
-  const char *fn, const uint8_t *gcode, uint32_t fs, const t_patch *ptch, uint32_t trampoff, uint32_t *offset
+  const char *fn, const uint8_t *gcode, uint32_t fs, const t_patch *ptch, uint32_t trampoff,
+  uint32_t maxsize, uint32_t *offset
 ) {
   *offset = trampoff + EZ_TRAMP_SPACE;
   if (ptch && ptch->hole_size && trampoff == ROUND_UP2(ptch->hole_addr, 1024))
-    return MIN(EZ_EMBED_MAXSIZE, MIN(fs, ptch->hole_addr + ptch->hole_size) - *offset) & ~3U;
+    return MIN(maxsize, MIN(fs, ptch->hole_addr + ptch->hole_size) - *offset) & ~3U;
   if (*offset != fs)
-    return 1024 + 512;                 // See ez_rom_blankspace
+    return 1024 + 512;                 // See ez_rom_blankspace and ez_scan_blankspace
   if (ez_effective_romsize(gcode, 0) != 0)
     return 0;                          // Some patches use the padding
 
@@ -268,27 +350,46 @@ static uint32_t find_embed_space(
   return size;
 }
 
+// The last bytes are not visible if the EEPROM is mapped there.
+static uint32_t visible_romsize(uint8_t mode) {
+  return uses_upper_eeprom(mode) ? 16*1024*1024 :
+         mode == EZSAVE_EEPROM64K_BIG ? MAX_GBA_ROM_SIZE - 64*1024 : MAX_GBA_ROM_SIZE;
+}
+
+NOINLINE
 bool ez_find_nor_igm_space(
-  const uint8_t *gcode, uint32_t fs, const t_patch *ptch, uint32_t blankoff,
-  uint32_t *romsize, uint32_t *trampoff
+  const char *fn, const uint8_t *gcode, uint32_t fs, const t_patch *ptch, uint32_t blankoff,
+  unsigned cheatsize, t_nor_layout *l
 ) {
   // Games are always padded to a full block, there's likely some space there.
   const uint32_t effsize = ez_effective_romsize(gcode, fs);
-  const uint32_t limit = uses_upper_eeprom(guess_savemode(gcode, fs, ptch)) ? 16*1024*1024 : MAX_GBA_ROM_SIZE;
+  const uint32_t limit = visible_romsize(guess_savemode(gcode, fs, ptch));
   const uint32_t end = ROUND_UP2(effsize, 1024);
-  *romsize = effsize;
-  if (effsize % NOR_BLOCK_SIZE && end + EZ_TRAMP_SPACE <= MIN(limit, ROUND_UP2(effsize, NOR_BLOCK_SIZE))) {
-    *trampoff = end;
-    *romsize = end + EZ_TRAMP_SPACE;
+  const uint32_t reqsize = EZ_TRAMP_SPACE + cheatsize;
+  *l = (t_nor_layout){ .romsize = effsize };
+
+  bool append = effsize % NOR_BLOCK_SIZE && end + reqsize <= MIN(limit, ROUND_UP2(effsize, NOR_BLOCK_SIZE));
+  if (!append) {
+    l->trampoff = find_tramp_space(gcode, fs, limit, ptch, blankoff);
+    if (l->trampoff && cheatsize && fn)
+      l->cheatsize = find_embed_space(fn, gcode, fs, ptch, l->trampoff, cheatsize, &l->cheatoff);
+    // Use one more block if necessary
+    if (!l->trampoff || (fn && l->cheatsize < cheatsize))
+      append = end + reqsize <= limit;
   }
-  else {
-    *trampoff = find_tramp_space(gcode, fs, limit, ptch, blankoff);
-    if (!*trampoff && end + EZ_TRAMP_SPACE <= limit) {
-      *trampoff = end;                 // Uses one more block
-      *romsize = end + EZ_TRAMP_SPACE;
-    }
+  if (append) {
+    l->trampoff = end;
+    l->cheatoff = end + EZ_TRAMP_SPACE;
+    l->cheatsize = cheatsize;
+    l->romsize = end + reqsize;
   }
-  return *trampoff != 0;
+  l->cheatsize = MIN(l->cheatsize, cheatsize);
+  return l->trampoff != 0;
+}
+
+static unsigned swap_image_size(unsigned cheats_size) {
+  return EZ_SWAP_HEADER + ROUND_UP2(ingame_menu_payload_size, 32) +
+         ROUND_UP2(ez_small_font_size() + cheats_size, 32);
 }
 
 // The menu must fit in a single PSRAM window. Avoids the first one, since that is
@@ -339,6 +440,19 @@ bool ez_find_igm_space(
       *size = EZ_PSRAM_WINSIZE;
     }
   }
+
+  // There's no space at all: place the menu in NOR and borrow some PSRAM while using it.
+  if (!*size && !upper_eeprom && fs > EZ_REMOTE_IGM_OFFSET + 2 * EZ_SWAP_MAXSIZE &&
+      reqsz <= EZ_SWAP_MAXSIZE && swap_image_size(cheats_size) <= EZ_SWAP_MAXIMAGE) {
+    const uint32_t tramp = find_tramp_space(gcode, fs, visible_romsize(guess_savemode(gcode, fs, ptch)), ptch, blankoff);
+    if (tramp && flashinfo.size && !ez_nor_foreign()) {
+      *trampoff = tramp;
+      *size = reqsz;
+      // The trampoline and cheats must be somewhere else.
+      const bool overlap = tramp + 16*1024 > EZ_REMOTE_IGM_OFFSET && tramp < EZ_REMOTE_IGM_OFFSET + EZ_SWAP_MAXSIZE + 16*1024;
+      *offset = EZ_REMOTE_IGM_OFFSET + (overlap ? EZ_SWAP_MAXSIZE + 128*1024 : 0);
+    }
+  }
   return *size != 0;
 }
 
@@ -358,7 +472,8 @@ static void copy_assets(uint32_t offset, const uint8_t *src, unsigned size) {
 NOINLINE
 static uint32_t load_igm(
   uint32_t offset, uint32_t space, const char *fn, bool rtc_patches, unsigned cheats,
-  uint16_t game_page, uint32_t trampoff, uint32_t embedoff, uint32_t embedsize
+  uint16_t game_page, uint32_t trampoff, uint32_t embedoff, uint32_t embedsize,
+  uint32_t norcheats, bool swap
 ) {
   const unsigned menu_size = ingame_menu_payload.menu_rsize;
   const uint32_t baddr = EZ_PSRAM_WINDOW + (offset % EZ_PSRAM_WINSIZE);
@@ -403,12 +518,52 @@ static uint32_t load_igm(
 
   igm.omega_embed_offset = embedoff;
   igm.omega_embed_size = embedsize;
+  igm.omega_nor_cheats = norcheats;
+  igm.omega_swap_base = swap ? EZ_SWAP_BASE : 0;
 
-  // The trampoline reads the key combo from here.
-  set_abort_lr(hotkey_list[hotkey_combo].mask << 16);
+  // Sleep mode has its own key combo
+  const uint16_t sleepkeys = !sleep_combo || sleep_combo - 1 == hotkey_combo ? 0xFFFF : hotkey_list[sleep_combo - 1].mask;
+  igm.omega_sleep_hotkey = sleepkeys;
+
+  // The trampoline reads the key combos from here.
+  set_abort_lr((hotkey_list[hotkey_combo].mask << 16) | sleepkeys);
+  ez_clear_active_cheats();
 
   ez_psram_write(offset, &igm, sizeof(igm));
   return menu_size + fontsz + cheats;
+}
+
+// Moves the menu to NOR (along with the code that will load it), for games with no space left.
+// See swap_params in ezomega_trampoline.S.
+#define SWAP_STAGING     EZ_PSRAM_WINSIZE
+NOINLINE
+static bool install_swap(uint32_t offset, uint32_t size) {
+  const uint32_t baddr = EZ_PSRAM_WINDOW + (offset % EZ_PSRAM_WINSIZE);
+  const unsigned menu_size = ingame_menu_payload.menu_rsize;
+  const unsigned codesz = ROUND_UP2(ingame_menu_payload_size, 32), datasz = ROUND_UP2(size - menu_size, 32);
+
+  uint32_t header[EZ_SWAP_HEADER / 4];
+  memset(header, 0xFF, sizeof(header));
+  memcpy(header, ez_swap_code, sizeof(header));
+  const uint32_t params[10] = {
+    EZ_SWAP_BASE + EZ_SWAP_HEADER,          baddr,             codesz,
+    EZ_SWAP_BASE + EZ_SWAP_HEADER + codesz, baddr + menu_size, datasz,
+    0x09000000 + EZ_SWAP_NOR_BACKUP,        baddr,             ROUND_UP2(size + 1024, 1024),
+    baddr + IGM_ENTRYPOINT_NOCHEATS_OFF
+  };
+  memcpy(&header[EZ_SWAP_PARAMS_OFF / 4], params, sizeof(params));
+  ez_psram_write(SWAP_STAGING, header, sizeof(header));
+
+  for (unsigned i = 0; i < codesz + datasz; i += 512) {
+    uint32_t tmp[512 / 4];
+    for (unsigned j = 0; j < sizeof(tmp); j += 32) {
+      const unsigned off = i + j;
+      ez_set_psram_window(offset / EZ_PSRAM_WINSIZE);
+      memcpy32(&tmp[j / 4], (void*)(baddr + (off < codesz ? off : off - codesz + menu_size)), 32);
+    }
+    ez_psram_write(SWAP_STAGING + EZ_SWAP_HEADER + i, tmp, sizeof(tmp));
+  }
+  return ez_nor_update(EZ_SWAP_NOR_OFFSET, SWAP_STAGING, EZ_SWAP_HEADER + codesz + datasz);
 }
 
 // Some blocks have no actual data, just space used by the menu while it runs.
@@ -660,6 +815,7 @@ unsigned ez_launch_gba(
   const uint32_t igm_entry = trampoff ? trampoff : igm_off;
 
   const uint8_t mode = guess_savemode(hdr->gcode, fs, ptch);
+  const bool swap = trampoff && !uses_upper_eeprom(mode);
   uint32_t table[EZTBL_WORDS];
   if (!setup_save(table, mode, fs, savefn, loadp, savep))
     return ERR_SAVE_CANTWRITE;
@@ -668,19 +824,29 @@ unsigned ez_launch_gba(
   bool allow_hw = !use_slowld;
   uint32_t igm_size = 0, hwsize = 0, embedoff = 0, embedsize = 0;
   if (ingame_menu) {
-    if (trampoff && cheats_size)
-      embedsize = find_embed_space(fn, hdr->gcode, fs, ptch, trampoff, &embedoff);
-    igm_size = load_igm(igm_off, igm_space, fn, rtcinfo != NULL, cheats_size, EZ_PAGE_PSRAM, trampoff, embedoff, embedsize);
-    if (allow_hw)
+    if (trampoff && cheats_size) {
+      embedsize = find_embed_space(fn, hdr->gcode, fs, ptch, trampoff, EZ_EMBED_MAXSIZE, &embedoff);
+      if (!embedsize)
+        cheats_size = 0;
+      else if (swap)
+        cheats_size = ez_trim_cheats((uint8_t*)&ROM_FONTBASE_U8[font_block_size()], cheats_size, EZ_MAX_CHEAT_BITS, NULL);
+    }
+    igm_size = load_igm(igm_off, igm_space, fn, rtcinfo != NULL, cheats_size, EZ_PAGE_PSRAM, trampoff,
+                        embedoff, embedsize, 0, swap);
+    if (swap) {
+      if (!install_swap(igm_off, igm_size))
+        return ERR_FLASH_OP;
+    }
+    else if (allow_hw)
       allow_hw = backup_igm(igm_off, igm_size);
   }
 
-  if (!load_rom(fn, fs, table, igm_off, igm_off + igm_space, allow_hw, &hwsize, progress))
+  if (!load_rom(fn, fs, table, igm_off, swap ? igm_off : igm_off + igm_space, allow_hw, &hwsize, progress))
     fatal_load_error();
 
   // Try a few times, just in case that the cart is still writing.
   int fixes[4] = {0};
-  if (ingame_menu && allow_hw) {
+  if (ingame_menu && allow_hw && !swap) {
     for (unsigned i = 0; i < ARRAY_SIZE(fixes) && (!i || fixes[i-1]); i++)
       fixes[i] = restore_igm(igm_off, igm_size);
     if (fixes[ARRAY_SIZE(fixes) - 1])
@@ -688,8 +854,8 @@ unsigned ez_launch_gba(
   }
 
   char info[160];
-  npf_snprintf(info, sizeof(info), " size=%lx hw=%lx mode=%x igm=%d off=%lx tr=%lx ch=%lx,%lx len=%lx fix=%d,%d,%d,%d\n",
-               (unsigned long)fs, (unsigned long)hwsize, mode, ingame_menu, (unsigned long)igm_off,
+  npf_snprintf(info, sizeof(info), " size=%lx hw=%lx mode=%x igm=%d%s off=%lx tr=%lx ch=%lx,%lx len=%lx fix=%d,%d,%d,%d\n",
+               (unsigned long)fs, (unsigned long)hwsize, mode, ingame_menu, swap ? "s" : "", (unsigned long)igm_off,
                (unsigned long)trampoff, (unsigned long)embedoff, (unsigned long)embedsize,
                (unsigned long)igm_size, fixes[0], fixes[1], fixes[2], fixes[3]);
   ez_log(fn, info);
@@ -708,8 +874,16 @@ unsigned ez_launch_gba(
     ez_special_apply((void*)EZ_PSRAM_WINDOW, w * EZ_PSRAM_WINSIZE, EZ_PSRAM_WINSIZE);
   }
   ez_set_psram_window(0);
-  if (ingame_menu && trampoff)
+  if (ingame_menu && trampoff) {
     ez_psram_write(trampoff, ez_trampoline, ez_trampoline_size);
+    if (swap) {
+      // Jump to the swap code instead. Also save the memory that the menu will be using.
+      const uint32_t entry = EZ_SWAP_BASE;
+      ez_psram_write(trampoff + ez_trampoline_size - 4, &entry, sizeof(entry));
+      if (!ez_nor_update(EZ_SWAP_NOR_BACKUP, igm_off, ROUND_UP2(igm_size + 1024, 1024)))
+        set_abort_lr(0xFFFFFFFF);      // The menu cannot be used, disable the key combos
+    }
+  }
 
   if (special & EZSPECIAL_MIRROR)
     for (unsigned i = 1024*1024; i < EZ_PSRAM_WINSIZE; i += 64*1024)
@@ -750,7 +924,7 @@ unsigned ez_launch_nor(
 
   // The trampoline was written along with the game, the first instruction jumps there.
   const uint16_t page = startblk * (NOR_BLOCK_SIZE / (128*1024));
-  uint32_t trampoff = 0;
+  uint32_t trampoff = 0, cheatoff = 0;
   if (ingame_menu) {
     uint32_t inst, code[EZ_TRAMP_SPACE / 4];
     flash_read(startblk * NOR_BLOCK_SIZE, (uint8_t*)&inst, sizeof(inst));
@@ -761,15 +935,31 @@ unsigned ez_launch_nor(
       flash_read(startblk * NOR_BLOCK_SIZE + trampoff, (uint8_t*)code, sizeof(code));
       if (memcmp(code, ez_trampoline, EZ_TRAMP_HANDLER_OFF))
         trampoff = 0;                  // The menu cannot be used
-      else if (memcmp(code, ez_trampoline, ez_trampoline_size))
-        cheats_size = 0;               // Written by some old version, without cheats
+    }
+    // Old versions have no usable cheats, and support one key combo only
+    const bool current = trampoff && !memcmp(code, ez_trampoline, ez_trampoline_size);
+    if (current && code[EZ_NORCHEATS_WORD] == EZ_NORCHEATS_MAGIC && code[EZ_NORCHEATS_WORD + 1] < romsize)
+      cheatoff = code[EZ_NORCHEATS_WORD + 1];
+
+    if (!cheatoff)
+      cheats_size = 0;
+    else if (cheats_size) {
+      uint8_t *cheats = (uint8_t*)&ROM_FONTBASE_U8[font_block_size()];
+      uint32_t *block = (uint32_t*)&cheats[cheats_size];
+      const unsigned blocksize = MIN(EZ_NORCHEATS_MAXSIZE, romsize - cheatoff) & ~3U;
+      flash_read(startblk * NOR_BLOCK_SIZE + cheatoff, (uint8_t*)block, blocksize);
+      cheats_size = ez_norcheats_match(cheats, cheats_size, block, blocksize);
     }
     if (trampoff)
-      load_igm(EZ_REMOTE_IGM_OFFSET, EZ_PSRAM_WINSIZE, fn, rtcinfo != NULL, cheats_size, page, trampoff, 0, 0);
+      load_igm(EZ_REMOTE_IGM_OFFSET, EZ_PSRAM_WINSIZE, fn, rtcinfo != NULL, cheats_size, page, trampoff,
+               0, 0, cheats_size ? GBA_ROM_BASE + cheatoff + 4 : 0, false);
+    if (!current)
+      set_abort_lr(hotkey_list[hotkey_combo].mask << 16);
   }
 
   char info[64];
-  npf_snprintf(info, sizeof(info), " nor=%d,%d mode=%x tr=%lx\n", startblk, numblks, mode, (unsigned long)trampoff);
+  npf_snprintf(info, sizeof(info), " nor=%d,%d mode=%x tr=%lx ch=%lx\n", startblk, numblks, mode,
+               (unsigned long)trampoff, (unsigned long)cheatoff);
   ez_log(fn, info);
 
   if (rtcinfo)

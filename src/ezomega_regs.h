@@ -40,9 +40,22 @@
 #define EZ_REMOTE_IGM_WINDOW 0x2000           // Register value
 
 #define EZ_TRAMP_HANDLER_OFF (8*4)            // Offsets in ezomega_trampoline.S
-#define EZ_TRAMP_CHEATS_OFF  (12*4)
 #define EZ_TRAMP_SPACE       512              // Space reserved for it
 #define EZ_EMBED_MAXSIZE     2048             // Max space for active cheats
+#define EZ_NORCHEATS_WORD    126              // Trampoline words, for NOR games (magic and offset)
+#define EZ_NORCHEATS_MAGIC   0x31544843
+#define EZ_NORCHEATS_MAXSIZE (64*1024)
+#define EZ_MAX_CHEAT_BITS    128              // Active cheats stored in registers
+
+// NOR area used by the menu if there's no PSRAM left, it follows the game list. The menu
+// takes (temporarily) some PSRAM from the game, that is restored using this copy.
+#define EZ_SWAP_NOR_OFFSET   0x00060000
+#define EZ_SWAP_NOR_BACKUP   0x00080000
+#define EZ_SWAP_MAXIMAGE     0x00020000
+#define EZ_SWAP_MAXSIZE      0x00060000
+#define EZ_SWAP_HEADER       512
+#define EZ_SWAP_BASE         (0x09000000 + EZ_SWAP_NOR_OFFSET)
+#define EZ_SWAP_PARAMS_OFF   8                // Byte offset for its parameters
 
 #ifdef __ASSEMBLER__
 
@@ -67,6 +80,19 @@
   bne  1b
   mov  pc, lr
   .fill 3, 4, 0             // Pad to OMEGA_STUB_SIZE
+.endm
+
+.macro OMEGA_TAIL_CODE      // Runs once the game is mapped (from the stack), calls its handler
+  add sp, sp, $(OMEGA_STUB_SIZE + 5*4)
+  pop {r1, r4-r7, lr}
+  mov r0, $0x04000000                // IRQ handlers are called with this value
+  str r1, [r0, #0x204]               // Restore the game's cart timings (WAITCNT)
+  ldr pc, [r0, #-12]
+.endm
+
+.macro OMEGA_EXIT_REGS page // r0-r7: window zero first, then the game mapping
+  .word 0x09FE0000, 0xD200, 0x1500, 0x20000
+  .word 0x09860000, 0x0000, 0x09880000, \page
 .endm
 
 #endif

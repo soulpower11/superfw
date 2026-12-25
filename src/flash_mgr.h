@@ -36,6 +36,7 @@
 #define GATTR_IGM            0x40      // IGM is enabled.
 #define GATTR_RTC            0x20      // RTC emulation is enabled.
 #define GATTR_EZMANUALSAVE   0x10      // EZ-Flash Omega: the game triggers SD card writes.
+#define GATTR_EZSAVETYPE     0x08      // EZ-Flash Omega: the save type was manually selected.
 #define GATTR_SAVETYPE_MSK   0x07      // Store the save type
 
 #define GATTR_SAVEM(p)       (p ? p->save_mode : 0x7)

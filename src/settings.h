@@ -60,6 +60,9 @@ typedef struct {
   bool use_igm;
   bool use_rtc;
   bool use_dsaving;
+  #ifdef EZFLASH_OMEGA
+  uint8_t save_type;                   // Zero for automatic, EnumSavetype (plus one) otherwise
+  #endif
 } t_rom_load_settings;
 
 typedef struct {
@@ -85,6 +88,9 @@ extern uint8_t save_path_nor_default;
 extern uint8_t state_path_default;
 extern uint8_t backup_sram_default;
 extern uint8_t hotkey_combo;
+#ifdef EZFLASH_OMEGA
+extern uint8_t sleep_combo;      // Zero means disabled, hotkey number (plus one) otherwise
+#endif
 extern uint8_t enable_cheats;
 extern uint8_t autoload_default;
 extern uint8_t autosave_default;

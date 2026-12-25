@@ -64,6 +64,9 @@ extern uint32_t omega_window;                    // PSRAM window (register value
 extern uint32_t omega_tramp_handler;
 extern uint32_t omega_embed_offset, omega_embed_size;
 extern uint32_t omega_embed_start[], omega_embed_end[];
+extern uint32_t omega_sleep_hotkey, omega_entry_keys, omega_swap_base, omega_nor_cheats;
+void omega_read_active_cheats(uint32_t *regs);
+void omega_write_active_cheats(const uint32_t *regs);
 #endif
 extern uint32_t spill_addr;                      // Spill buffer that gets reloaded on IGM exit
 extern char savefile_pattern[256];
@@ -772,39 +775,90 @@ bool update_cheat_table() {
 }
 
 #ifdef EZFLASH_OMEGA
+static t_cheathdr *next_cheat(t_cheathdr *e) {
+  return (t_cheathdr*)&e->data[e->slen * 4 + e->codelen * 8];
+}
+
+// Active cheats are also stored in some unused registers. NOR games need that, and it's the
+// only place that survives if the menu is loaded on every use.
+static void load_active_cheats() {
+  uint32_t regs[5];
+  omega_read_active_cheats(regs);
+
+  t_cheathdr *e = (t_cheathdr*)(cheat_base_addr + 4);
+  for (unsigned i = 0; i < *(uint32_t*)cheat_base_addr; i++, e = next_cheat(e)) {
+    const unsigned n = omega_nor_cheats ? e->_pad : i;
+    const bool enabled = n < regs[4] && ((regs[n / 32] >> (n % 32)) & 1);
+    if (e->enabled != enabled)
+      *(uint16_t*)&e->enabled = enabled | (e->_pad << 8);
+  }
+}
+
+static bool store_active_cheats() {
+  uint32_t regs[5] = {0};
+  const t_cheathdr *e = (t_cheathdr*)(cheat_base_addr + 4);
+  for (unsigned i = 0; i < *(uint32_t*)cheat_base_addr; i++, e = next_cheat((t_cheathdr*)e)) {
+    const unsigned n = omega_nor_cheats ? e->_pad : i;
+    if (e->enabled && n < EZ_MAX_CHEAT_BITS) {
+      regs[n / 32] |= 1U << (n % 32);
+      regs[4] = MAX(regs[4], n + 1);
+    }
+  }
+  omega_write_active_cheats(regs);
+  return regs[4] != 0;
+}
+
 // Copies the active cheats (and the code that runs them) to some unused part of the game,
-// returns the address of the IRQ handler or zero if it's not possible.
+// returns the address of the IRQ handler or zero if there are none.
 NOINLINE
 static uint32_t embed_cheats() {
   uint32_t buf[EZ_EMBED_MAXSIZE / 4];
   const unsigned maxsize = MIN(omega_embed_size, sizeof(buf));
-  unsigned size = (uintptr_t)omega_embed_end - (uintptr_t)omega_embed_start;
+  const unsigned codesize = (uintptr_t)omega_embed_end - (uintptr_t)omega_embed_start;
+  unsigned size = codesize;
   if (size + 8 > maxsize)
     return 0;
   memcpy(buf, omega_embed_start, size);
   buf[0] = omega_tramp_handler;
 
-  const uint8_t *p = (uint8_t*)cheat_base_addr;
-  const unsigned num_cheats = *(uint32_t*)p;
-  p += 4;
-  for (unsigned i = 0; i < num_cheats; i++) {
-    const t_cheathdr *e = (t_cheathdr*)p;
+  t_cheathdr *e = (t_cheathdr*)(cheat_base_addr + 4);
+  for (unsigned i = 0; i < *(uint32_t*)cheat_base_addr; i++, e = next_cheat(e)) {
     const unsigned csize = e->codelen * 8;
-    p = &e->data[e->slen * 4];
-    if (e->enabled) {
-      if (size + csize + 8 > maxsize)
-        return 0;
-      memcpy(&buf[size / 4], p, csize);
+    if (!e->enabled)
+      continue;
+    if (size + csize + 8 > maxsize)
+      *(uint16_t*)&e->enabled = e->_pad << 8;          // No more space, disable it
+    else {
+      memcpy(&buf[size / 4], &e->data[e->slen * 4], csize);
       size += csize;
     }
-    p += csize;
   }
+  if (size == codesize)
+    return 0;
   buf[size / 4] = buf[size / 4 + 1] = 0xFFFFFFFF;
   size += 8;
 
   ez_psram_write(omega_embed_offset, buf, size);
   ez_set_psram_window(omega_window >> 12);
   return GBA_ROM_BASE + omega_embed_offset + 4;
+}
+
+// Returns the IRQ handler for the active cheats, for games that cannot see the menu.
+static uint32_t remote_cheats_handler() {
+  if (omega_nor_cheats)
+    return store_active_cheats() ? omega_nor_cheats : 0;
+  const uint32_t handler = embed_cheats();
+  if (omega_swap_base)
+    store_active_cheats();
+  return handler;
+}
+
+// Gives the game its memory back, if we took it.
+static void restore_game_memory() {
+  if (omega_swap_base) {
+    const uint32_t *params = (uint32_t*)(omega_swap_base + EZ_SWAP_PARAMS_OFF + 2 * 12);
+    memory_copy32((void*)params[1], (void*)params[0], params[2] / 4);
+  }
 }
 #endif
 
@@ -877,6 +931,7 @@ typedef unsigned (*menu_getoptcnt_fn)();
 void clear_and_reset();
 
 void reset_game() {
+  restore_game_memory();
   ez_set_psram_window(0);
   ez_set_rompage(omega_game_page);
   clear_and_reset();
@@ -1023,7 +1078,11 @@ bool cheat_active_action() {
   }
 
   t_cheathdr *e = (t_cheathdr*)(((uint8_t*)cheat_base_addr) + off);
+  #ifdef EZFLASH_OMEGA
+  *(uint16_t*)&e->enabled ^= 1;        // Preserves the padding byte, it's used for NOR games
+  #else
   e->enabled ^= 1;
+  #endif
 
   return false;
 }
@@ -1384,7 +1443,27 @@ void ingame_menu_blocked(uint32_t *use_cheats_hook) {
 }
 
 
+#ifdef EZFLASH_OMEGA
+static void ingame_menu_main(uint32_t *use_cheats_hook);
+
 void ingame_menu_loop(uint32_t *use_cheats_hook) {
+  if (cheat_base_addr && (omega_nor_cheats || omega_swap_base))
+    load_active_cheats();
+
+  if (omega_entry_keys == omega_sleep_hotkey && omega_sleep_hotkey != 0xFFFF)
+    action_sleep();
+  else
+    ingame_menu_main(use_cheats_hook);
+
+  // It's the handler address for these games (instead of a boolean)
+  if (omega_tramp_handler)
+    *use_cheats_hook = cheat_base_addr ? remote_cheats_handler() : 0;
+}
+
+static void ingame_menu_main(uint32_t *use_cheats_hook) {
+#else
+void ingame_menu_loop(uint32_t *use_cheats_hook) {
+#endif
   setup_video_frame();
 
   unsigned framen = 0;
@@ -1499,13 +1578,5 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
 
   if (cheat_base_addr)
     *use_cheats_hook = update_cheat_table();
-  #ifdef EZFLASH_OMEGA
-  // Any other value is the address of the handler to use.
-  if (cheat_base_addr && *use_cheats_hook && omega_embed_size) {
-    const uint32_t handler = embed_cheats();
-    if (handler)
-      *use_cheats_hook = handler;
-  }
-  #endif
 }
 

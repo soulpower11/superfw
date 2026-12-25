@@ -70,7 +70,10 @@ const struct {
 };
 
 // EZ-Flash's cheat files (values are the memory contents after running the cheats)
-unsigned ez_trim_cheats(uint8_t *buffer, unsigned size, bool (*fits)(unsigned size));
+unsigned ez_trim_cheats(uint8_t *buffer, unsigned size, unsigned maxcnt, bool (*fits)(unsigned size));
+unsigned ez_norcheats_build(const uint8_t *cheats, unsigned size, uint32_t *out, unsigned maxsize);
+unsigned ez_norcheats_match(uint8_t *cheats, unsigned size, const uint32_t *block, unsigned blocksize);
+const uint32_t ez_norcheats[4] = { 1, 2, 3, 4 }, ez_norcheats_size = 16;
 int ez_read_cheats(uint8_t *buffer, unsigned maxsize, const char *fn);
 bool check_file_exists(const char *fn) { return false; }
 
@@ -121,6 +124,39 @@ static int run_cheat(const uint8_t *buf, int size, unsigned num, const char *tit
 static unsigned maxfit;
 static bool size_fits(unsigned size) { return size <= maxfit; }
 
+static void test_norcheats() {
+  static uint32_t tmp[8*1024], block[8*1024], other[8*1024];
+  int size = ez_read_cheats((uint8_t*)tmp, sizeof(tmp), "data/ezflash1.cht");
+  assert(size > 0 && tmp[0] == 4);
+  const unsigned bsize = ez_norcheats_build((uint8_t*)tmp, size, NULL, sizeof(block));
+  assert(bsize > 16 + 4 * 12 && bsize == ez_norcheats_build((uint8_t*)tmp, size, block, sizeof(block)));
+  assert(!memcmp(block, ez_norcheats, 16) && block[bsize / 4 - 1] == 0xFFFFFFFF);
+
+  // Everything matches
+  assert(ez_norcheats_match((uint8_t*)tmp, size, block, sizeof(block)) == size && tmp[0] == 4);
+  const t_cheathdr *h = (t_cheathdr*)&tmp[1];
+  for (unsigned i = 0; i < 4; i++) {
+    assert(h->_pad == i && !h->enabled);
+    h = (t_cheathdr*)&h->data[h->slen * 4 + h->codelen * 8];
+  }
+
+  // Some other cheats, only the last one is there too.
+  size = ez_read_cheats((uint8_t*)other, sizeof(other), "data/ezflash4.cht");
+  assert(size > 0 && other[0] == 3);
+  size = ez_norcheats_match((uint8_t*)other, size, block, bsize);
+  assert(size > 0 && other[0] == 1);
+  h = (t_cheathdr*)&other[1];
+  assert(h->_pad == 3 && !strcmp((char*)h->data, "Same") && run_cheat((uint8_t*)other, size, 0, "Same") == 1);
+
+  // Only some of them fit
+  size = ez_read_cheats((uint8_t*)tmp, sizeof(tmp), "data/ezflash1.cht");
+  const unsigned small = ez_norcheats_build((uint8_t*)tmp, size, block, bsize - 4);
+  assert(small && small < bsize);
+  assert(ez_norcheats_match((uint8_t*)tmp, size, block, small) && tmp[0] == 3);
+  assert(!ez_norcheats_build((uint8_t*)tmp, size, block, 20));
+  assert(ez_trim_cheats((uint8_t*)tmp, size, 2, NULL) && tmp[0] == 2);
+}
+
 static void test_ezflash() {
   static uint32_t tmp32[32*1024/4];
   uint8_t *tmp = (uint8_t*)tmp32;
@@ -152,13 +188,13 @@ static void test_ezflash() {
 
   // Trim the last cheat(s)
   maxfit = ret;
-  assert(ez_trim_cheats(tmp, ret, size_fits) == ret && tmp32[0] == 2);
+  assert(ez_trim_cheats(tmp, ret, ~0U, size_fits) == ret && tmp32[0] == 2);
   maxfit = ret - 1;
-  ret = ez_trim_cheats(tmp, ret, size_fits);
+  ret = ez_trim_cheats(tmp, ret, ~0U, size_fits);
   assert(ret > 700 && ret <= maxfit && tmp32[0] == 1);
   assert(run_cheat(tmp, ret, 0, "Big") == 700 && run_cheat(tmp, ret, 1, "") < 0);
   maxfit = 100;
-  assert(!ez_trim_cheats(tmp, ret, size_fits) && !tmp32[0]);
+  assert(!ez_trim_cheats(tmp, ret, ~0U, size_fits) && !tmp32[0]);
 
   // Not enough space
   assert(ez_read_cheats(tmp, 512, "data/ezflash3.cht") < 0);
@@ -170,6 +206,7 @@ static void test_ezflash() {
 
 int main() {
   test_ezflash();
+  test_norcheats();
 
   uint8_t tmp[32*1024];
 

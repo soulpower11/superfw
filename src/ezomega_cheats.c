@@ -355,10 +355,10 @@ int ez_find_cheats(const char *fn, const char *gcode, uint8_t version, char *pat
   return -1;
 }
 
-unsigned ez_trim_cheats(uint8_t *buffer, unsigned size, bool (*fits)(unsigned size)) {
+unsigned ez_trim_cheats(uint8_t *buffer, unsigned size, unsigned maxcnt, bool (*fits)(unsigned size)) {
   // Find the maximum size that fits first, checking that is a bit slow.
-  unsigned minsz = 0, maxsz = size;
-  while (minsz < maxsz) {
+  unsigned minsz = fits ? 0 : size, maxsz = size;
+  while (fits && minsz < maxsz) {
     const unsigned mid = (minsz + maxsz + 1) / 2;
     if (fits(mid))
       minsz = mid;
@@ -367,7 +367,7 @@ unsigned ez_trim_cheats(uint8_t *buffer, unsigned size, bool (*fits)(unsigned si
   }
 
   unsigned off = 4, count = 0;
-  while (off < size) {
+  while (off < size && count < maxcnt) {
     const t_cheathdr *h = (t_cheathdr*)&buffer[off];
     const unsigned next = off + sizeof(t_cheathdr) + h->slen * 4 + h->codelen * 8;
     if (next > minsz)
@@ -377,4 +377,62 @@ unsigned ez_trim_cheats(uint8_t *buffer, unsigned size, bool (*fits)(unsigned si
   }
   *(uint32_t*)buffer = count;
   return count ? off : 0;
+}
+
+// The cheats written along with NOR games: the code that runs them and a list of cheats, just
+// their size and codes. An 0xFFFFFFFF size marks the end.
+unsigned ez_norcheats_build(const uint8_t *cheats, unsigned size, uint32_t *out, unsigned maxsize) {
+  unsigned outsize = ez_norcheats_size, count = 0;
+  if (!size || outsize + 4 > maxsize)
+    return 0;
+  if (out)
+    memcpy32(out, ez_norcheats, outsize);
+
+  for (unsigned off = 4; off < size && count < EZ_MAX_CHEAT_BITS; count++) {
+    const t_cheathdr *h = (t_cheathdr*)&cheats[off];
+    const unsigned csize = h->codelen * 8;
+    if (outsize + csize + 8 > maxsize)
+      break;
+    if (out) {
+      out[outsize / 4] = csize;
+      memcpy32(&out[outsize / 4 + 1], &h->data[h->slen * 4], csize);
+    }
+    outsize += csize + 4;
+    off += sizeof(t_cheathdr) + h->slen * 4 + csize;
+  }
+  if (out)
+    out[outsize / 4] = 0xFFFFFFFF;
+  return count ? outsize + 4 : 0;
+}
+
+// Drops any cheats that are not in that list, and sets the index for the other ones. Cheat
+// files might have changed after writing the game to NOR. Returns the new size.
+unsigned ez_norcheats_match(uint8_t *cheats, unsigned size, const uint32_t *block, unsigned blocksize) {
+  unsigned outoff = 4, count = 0;
+  for (unsigned off = 4; off < size; ) {
+    t_cheathdr *h = (t_cheathdr*)&cheats[off];
+    const unsigned csize = h->codelen * 8;
+    const unsigned total = sizeof(t_cheathdr) + h->slen * 4 + csize;
+    off += total;
+
+    unsigned boff = ez_norcheats_size / 4;
+    for (unsigned n = 0; n < EZ_MAX_CHEAT_BITS && boff < blocksize / 4; n++) {
+      const uint32_t bsize = block[boff++];
+      if (bsize > 255 * 8 || boff + bsize / 4 > blocksize / 4)
+        break;
+      if (bsize == csize && !memcmp(&block[boff], &h->data[h->slen * 4], csize)) {
+        // Do not use byte writes, since this lives in PSRAM.
+        *(volatile uint16_t*)&h->enabled = n << 8;
+        if (outoff != off - total)
+          for (unsigned i = 0; i < total; i += 4)
+            *(uint32_t*)&cheats[outoff + i] = ((uint32_t*)h)[i / 4];
+        outoff += total;
+        count++;
+        break;
+      }
+      boff += bsize / 4;
+    }
+  }
+  *(uint32_t*)cheats = count;
+  return count ? outoff : 0;
 }

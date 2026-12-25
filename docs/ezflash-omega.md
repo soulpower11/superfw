@@ -85,12 +85,15 @@ Known limitations
 
  - NOR games and 16MiB games with EEPROM use a small trampoline for the in-game menu,
    since they cannot see it. It needs some unused space in the ROM (not in the case of
-   most NOR games, they can grow). In the case of
-   16MiB games active cheats are placed in unused ROM space too, NOR games must switch
-   mappings on every frame.
- - NOR games that were written by previous versions must be written again to use the menu
-   and the cheats.
- - Some 32MiB games do not have enough free space for the in-game menu.
+   most NOR games, they can grow). If there is none at the end, the whole ROM is searched
+   once (the result is stored in `/.superfw/omega-space.bin`).
+ - Active cheats are placed in unused ROM space for those games. NOR games contain all
+   their cheats (up to 128), so they must be written again if the cheat file changes.
+ - NOR games that were written by previous versions must be written again to use cheats
+   and the sleep key combo.
+ - 32MiB games with no space for the menu use a NOR area (384KiB after the game list, plus
+   128KiB for the menu itself) and borrow some PSRAM while the menu is open. It's written
+   when launching a different game. It's not possible if NOR has EZ-Flash games.
  - Games written to NOR by EZ-Flash's kernel cannot be used, they must be erased.
 
 Source files

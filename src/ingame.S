@@ -149,12 +149,19 @@ savestate_pattern:     .fill 256, 1, 0          // File name pattern (NULL termi
 .globl omega_tramp_handler
 .globl omega_embed_offset
 .globl omega_embed_size
+.globl omega_sleep_hotkey
+.globl omega_swap_base
+.globl omega_nor_cheats
+.globl omega_entry_keys
 omega_window:          .word 0x0    // PSRAM window (register value) where we live
 omega_game_delta:      .word 0x0    // Add it to window addresses to get game addresses
 omega_game_page:       .word EZ_PAGE_PSRAM
 omega_tramp_handler:   .word 0x0    // Trampoline IRQ handler, if we use it
 omega_embed_offset:    .word 0x0    // Where to place the active cheats, if we use it
 omega_embed_size:      .word 0x0
+omega_sleep_hotkey:    .word 0xFFFF // Sleep key combo mask
+omega_swap_base:       .word 0x0    // Not zero if we are using some memory from the game
+omega_nor_cheats:      .word 0x0    // Cheats IRQ handler, for NOR games
 #endif
 
 
@@ -167,9 +174,10 @@ omega_switch_stub:
 omega_enter_regs:           // r0-r5: kernel mapping goes first
   .word 0x09FE0000, 0xD200, 0x1500, 0x20000
   .word 0x09880000, 0x8002
-omega_exit_regs:            // r0-r7: window zero first, then the game mapping
-  .word 0x09FE0000, 0xD200, 0x1500, 0x20000
-  .word 0x09860000, 0x0000, 0x09880000, EZ_PAGE_PSRAM
+omega_exit_regs:
+  OMEGA_EXIT_REGS EZ_PAGE_PSRAM
+omega_entry_keys:           // Buttons that were pressed when entering the menu
+  .word 0
 
 // Copies the stub to the stack, clobbers r0-r7 and ip.
 .macro push_omega_stub
@@ -259,6 +267,10 @@ ingame_menu_entrypoint_nocheats:
   ldr r2, (ingame_menu_hotkey + 2)    // Read mask from constant pool (rotate by 16)
   ldr r1, [r0, #REG_P1]      // It's actually a 16 bit reg really
   cmp r2, r1, lsl #16        // Compare the lowest 16 bits only!
+  #ifdef EZFLASH_OMEGA
+  ldrne r2, (omega_sleep_hotkey + 2)
+  cmpne r2, r1, lsl #16
+  #endif
   ldrne pc, [r0, #-12]       // Key combo mismatch, resume executing the user's IRQ handler
   b ingame_menu_entry
 
@@ -278,30 +290,21 @@ ingame_menu_entrypoint_cheats:
   ldr r2, (ingame_menu_hotkey + 2)    // Read mask from constant pool (rotate by 16)
   ldr r1, [r0, #REG_P1]      // It's actually a 16 bit reg really
   cmp r2, r1, lsl #16        // Compare the lowest 16 bits only!
+  #ifdef EZFLASH_OMEGA
+  ldrne r2, (omega_sleep_hotkey + 2)
+  cmpne r2, r1, lsl #16
+  #endif
   ldrne pc, [r0, #-12]       // Key combo mismatch, resume executing the user's IRQ handler
 
   #ifdef EZFLASH_OMEGA
   b ingame_menu_entry
 
 omega_remote_entry:
-  // Same as above, but the game (and its IRQ handler) is not mapped here.
+  // The game is not mapped here. The trampoline has already checked the keys.
   add sp, $OMEGA_STUB_SIZE
   pop {r1, r4-r7, lr}
   str r1, saved_waitcnt
-  ldr r1, use_cheats_irq
-  cmp r1, $1
-  bne omega_entered                  // The trampoline has already checked the keys
-
-  push {r5-r6, lr}
-  bl cheat_process_arm
-  pop {r5-r6, lr}
-
-  mov r0, $0x04000000
-  ldr r2, (ingame_menu_hotkey + 2)
-  ldr r1, [r0, #REG_P1]
-  cmp r2, r1, lsl #16
-  beq omega_entered
-  b return_to_remote
+  b omega_entered
   #endif
 
   // Enter menu mode!
@@ -328,6 +331,11 @@ omega_mapped:
   pop {r1, r4-r7, lr}
   str r1, saved_waitcnt
 omega_entered:
+  mov r0, $0x04000000
+  ldr r1, [r0, #REG_P1]
+  mov r1, r1, lsl #16
+  mov r1, r1, lsr #16
+  str r1, omega_entry_keys
   #else
   // Enable writing to SDRAM, since we store/spill data here!
   mov r0, $0x5
@@ -548,10 +556,9 @@ omega_entered:
   #ifdef EZFLASH_OMEGA
     // The game cannot see the menu, restore everything from here and use the trampoline.
     ldr r0, omega_tramp_handler
-    ldr r2, use_cheats_irq            // Can be the address of the embedded handler too
-    cmp r2, $1
-    addeq r0, r0, $(EZ_TRAMP_CHEATS_OFF - EZ_TRAMP_HANDLER_OFF)
-    movhi r0, r2
+    ldr r2, use_cheats_irq            // It's the address of the cheats handler
+    cmp r2, $0
+    movne r0, r2
     str r0, [r1, #-4]
     ldr r1, spill_addr
     b restore_regs
@@ -714,6 +721,9 @@ return_to_remote:
   // stack: the switch stub, some code that runs afterwards, and the regs to restore.
   ldr r1, saved_waitcnt
   push {r1, r4-r7, lr}
+  ldr r0, omega_swap_base            // Must restore the game, continue from NOR
+  cmp r0, $0
+  addne pc, r0, $4
   adrl ip, omega_tail_code
   ldmia ip, {r0-r3, ip}
   push {r0-r3, ip}
@@ -725,11 +735,7 @@ return_to_remote:
   mov pc, sp
 
 omega_tail_code:
-  add sp, sp, $(OMEGA_STUB_SIZE + 5*4)
-  pop {r1, r4-r7, lr}
-  mov r0, $0x04000000                // IRQ handlers are called with this value
-  str r1, [r0, #REG_WAITCNT]         // Restore the game's cart timings
-  ldr pc, [r0, #-12]
+  OMEGA_TAIL_CODE
 
   #else
   // Check whether we are running from SDRAM or NOR
@@ -982,6 +988,24 @@ def_function(get_cheat_table):
   ldr r3, sob_addr
   add r0, r0, r3
   bx lr
+
+#ifdef EZFLASH_OMEGA
+// Active cheats are stored in the FIQ mode registers (see ezomega_trampoline.S). r0 points
+// to five words: a bitmap and the number of cheats to check.
+def_function(omega_read_active_cheats):
+  mrs r1, cpsr
+  msr cpsr_c, $0xD1
+  stmia r0, {r8-r12}
+  msr cpsr_c, r1
+  bx lr
+
+def_function(omega_write_active_cheats):
+  mrs r1, cpsr
+  msr cpsr_c, $0xD1
+  ldmia r0, {r8-r12}
+  msr cpsr_c, r1
+  bx lr
+#endif
 
 def_function(clear_and_reset):
   // Setup a proper system and SVC mode stack, not sure if the game could have borked it.

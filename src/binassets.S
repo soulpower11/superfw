@@ -32,6 +32,13 @@
     .word (name##_end - name);  \
   .global name##_size;
 
+#define EMPTY_ASSET(name)       \
+  .global name, name##_size;    \
+  .balign 4;                    \
+  name:                         \
+  name##_size:                  \
+    .word 0;
+
 .text
 .balign 4
 
@@ -39,14 +46,23 @@
 DEF_ASSET(ingame_menu_payload, "ingamemenu.payload")
 
 // Direct save payload
+#ifdef EZFLASH_OMEGA
+  // Not used (nor the trampoline below), save some memory. See ezomega_loader.c
+  EMPTY_ASSET(directsave_payload)
+#else
 DEF_ASSET(directsave_payload, "directsave.payload")
+#endif
 
 // DLDI payload (builtin!)
 DEF_ASSET(dldi_payload, "superfw.dldi.payload")
 
 // IGM trampoline gadget for NOR flashed games
 #ifdef SUPPORT_NORGAMES
+  #ifdef EZFLASH_OMEGA
+  EMPTY_ASSET(ingame_trampoline_payload)
+  #else
   DEF_ASSET(ingame_trampoline_payload, "ingame_trampoline.payload")
+  #endif
 #endif
 
 

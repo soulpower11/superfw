@@ -286,9 +286,10 @@ bool ez_nor_allocate(uint8_t *blockmap, unsigned nalloc, t_reg_entry *ndata) {
 NOINLINE
 unsigned ez_nor_write_game(
   const char *fn, uint32_t fs, const t_rom_header *hdr, const t_patch *ptch,
-  bool rtc_patches, uint32_t romsz, uint32_t trampoff,
+  bool rtc_patches, const t_nor_layout *layout, const uint32_t *cheats,
   unsigned startblk, unsigned numblks, uint8_t *attrs, progress_fn progress
 ) {
+  const uint32_t romsz = layout->romsize, trampoff = layout->trampoff;
   if (!startblk || !flashinfo.size || romsz > numblks * NOR_BLOCK_SIZE || startblk + numblks > NOR_BLOCK_COUNT)
     return ERR_FLASH_OP;
 
@@ -330,9 +331,25 @@ unsigned ez_nor_write_game(
     ez_special_apply((void*)EZ_PSRAM_WINDOW, base, piece);
     if (!base)
       fix_gba_header((uint16_t*)EZ_PSRAM_WINDOW);
-    if (trampoff >= base && trampoff - base < piece && trampoff)
-      ez_psram_write(STAGE_WINDOW * EZ_PSRAM_WINSIZE + trampoff - base, ez_trampoline, ez_trampoline_size);
     ez_set_psram_window(0);
+    if (trampoff >= base && trampoff - base < piece && trampoff) {
+      uint32_t tramp[EZ_TRAMP_SPACE / 4];
+      memset(tramp, 0xFF, sizeof(tramp));
+      memcpy(tramp, ez_trampoline, ez_trampoline_size);
+      if (layout->cheatsize) {
+        tramp[EZ_NORCHEATS_WORD] = EZ_NORCHEATS_MAGIC;
+        tramp[EZ_NORCHEATS_WORD + 1] = layout->cheatoff;
+      }
+      ez_psram_write(STAGE_WINDOW * EZ_PSRAM_WINSIZE + trampoff - base, tramp, sizeof(tramp));
+    }
+    for (uint32_t i = 0; i < layout->cheatsize; i += 4) {
+      const uint32_t addr = layout->cheatoff + i;
+      if (addr >= base && addr - base < piece) {
+        // The first word is the next IRQ handler
+        const uint32_t w = i ? cheats[i / 4] : GBA_ROM_BASE + trampoff + EZ_TRAMP_HANDLER_OFF;
+        ez_psram_write(STAGE_WINDOW * EZ_PSRAM_WINSIZE + addr - base, &w, sizeof(w));
+      }
+    }
 
     // Erase and program each sector, and verify it.
     for (uint32_t off = 0; off < piece && !err; off += NOR_SECTOR) {
@@ -356,6 +373,39 @@ unsigned ez_nor_write_game(
 
   f_close(&fd);
   return err;
+}
+
+NOINLINE
+bool ez_nor_update(uint32_t addr, uint32_t psram_offset, uint32_t size) {
+  uint32_t buf[COPY_BS / 4];
+  bool prepared = false;
+  for (uint32_t s = 0; s < size; s += NOR_SECTOR) {
+    const unsigned secsize = MIN(NOR_SECTOR, size - s);
+    // First pass: check whether it's any different. Then program it.
+    bool same = true;
+    for (unsigned pass = 0; pass < 2 && (!pass || !same); pass++) {
+      if (pass) {
+        if (!prepared)
+          nor_unprotect();
+        prepared = true;
+        if (!flash_check_erased(addr + s, NOR_SECTOR) && !flash_erase_sector(addr + s))
+          return false;
+      }
+      for (unsigned i = 0; i < secsize && (pass || same); i += COPY_BS) {
+        const uint32_t src = psram_offset + s + i;
+        const unsigned chunk = ROUND_UP2(MIN(COPY_BS, secsize - i), 32);
+        ez_set_psram_window(src / EZ_PSRAM_WINSIZE);
+        dma_memcpy32(buf, (void*)(EZ_PSRAM_WINDOW + src % EZ_PSRAM_WINSIZE), chunk / 4);
+        ez_set_psram_window(0);
+        if (!pass)
+          same = flash_verify(addr + s + i, (uint8_t*)buf, chunk);
+        else if (!flash_program(addr + s + i, (uint8_t*)buf, chunk) ||
+                 !flash_verify(addr + s + i, (uint8_t*)buf, chunk))
+          return false;
+      }
+    }
+  }
+  return true;
 }
 
 // Backs up the chip that contains the bootloader (first 64KiB) and the kernel (2MiB

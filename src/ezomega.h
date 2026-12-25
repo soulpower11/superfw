@@ -56,11 +56,18 @@ void ez_special_apply(void *buffer, uint32_t baseaddr, uint32_t size);
 uint32_t ez_effective_romsize(const uint8_t *gcode, uint32_t fs);   // Includes the patches
 
 // NOR games
+typedef struct {
+  uint32_t romsize;                    // ROM size, including the trampoline and cheats
+  uint32_t trampoff;                   // Trampoline, zero if there's no menu
+  uint32_t cheatoff, cheatsize;        // Cheats (zero if there are none), might not fit completely
+} t_nor_layout;
 bool ez_nor_foreign();                   // NOR contains games written by EZ-Flash's kernel
 bool ez_nor_wipe();
+// Copies some PSRAM contents to NOR, does nothing if it's already there.
+bool ez_nor_update(uint32_t addr, uint32_t psram_offset, uint32_t size);
 unsigned ez_nor_write_game(
   const char *fn, uint32_t fs, const t_rom_header *hdr, const t_patch *ptch,
-  bool rtc_patches, uint32_t romsz, uint32_t trampoff,     // No menu if the offset is zero
+  bool rtc_patches, const t_nor_layout *layout, const uint32_t *cheats,
   unsigned startblk, unsigned numblks, uint8_t *attrs, progress_fn progress);
 // Makes a backup of the kernel, returns its file name (64 byte buffer)
 bool ez_backup_kernel(char *kernelfn, progress_fn progress);
@@ -76,7 +83,12 @@ void ez_log(const char *fn, const char *info);
 // Loads the cheats for a game, supports EZ-Flash's cheat library. Returns its size (or negative)
 int ez_find_cheats(const char *fn, const char *gcode, uint8_t version, char *path, unsigned pathsize, uint8_t *buffer, unsigned maxsize);
 // Drops some cheats (the last ones) until they fit, returns the new size.
-unsigned ez_trim_cheats(uint8_t *buffer, unsigned size, bool (*fits)(unsigned size));
+unsigned ez_trim_cheats(uint8_t *buffer, unsigned size, unsigned maxcnt, bool (*fits)(unsigned size));
+// Cheats for NOR games, they must be written along with them. The output buffer is optional.
+unsigned ez_norcheats_build(const uint8_t *cheats, unsigned size, uint32_t *out, unsigned maxsize);
+unsigned ez_norcheats_match(uint8_t *cheats, unsigned size, const uint32_t *block, unsigned blocksize);
+extern const uint32_t ez_norcheats[], ez_norcheats_size;
+void ez_clear_active_cheats();
 int ez_read_cheats(uint8_t *buffer, unsigned maxsize, const char *fn);
 
 // Reduced version of the font pack, for the in-game menu.
@@ -91,12 +103,17 @@ bool ez_find_igm_space(
   uint32_t *offset, uint32_t *size, uint32_t *trampoff);
 // Same for NOR games: finds some space for the trampoline, might make the game bigger.
 bool ez_find_nor_igm_space(
-  const uint8_t *gcode, uint32_t fs, const t_patch *ptch, uint32_t blankoff,
-  uint32_t *romsize, uint32_t *trampoff);
+  const char *fn, const uint8_t *gcode, uint32_t fs, const t_patch *ptch, uint32_t blankoff,
+  unsigned cheatsize, t_nor_layout *layout);
 uint32_t ez_rom_blankspace(const char *fn, uint32_t fs);
+// Looks for unused space in the whole ROM. It's slow, but the result is cached.
+uint32_t ez_scan_blankspace(const char *fn, uint32_t fs, const t_rom_header *hdr, void (*progress)(unsigned, unsigned));
+
+// Save type to use (EnumSavetype) instead of guessing it, negative to disable.
+extern int8_t ez_forced_savetype;
 
 // In-game menu trampoline (ezomega_trampoline.S)
-extern const uint32_t ez_trampoline[], ez_trampoline_size;
+extern const uint32_t ez_trampoline[], ez_trampoline_size, ez_swap_code[];
 
 // These only return on error.
 unsigned ez_launch_gba(

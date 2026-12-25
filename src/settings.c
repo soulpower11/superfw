@@ -101,6 +101,9 @@ uint8_t backup_sram_default = 0;  // Number of older SRAM save to keep as backup
 
 uint8_t hotkey_combo = 0;  // Hotkey Combo number
 #ifdef EZFLASH_OMEGA
+uint8_t sleep_combo = 2;   // L+R+Select
+#endif
+#ifdef EZFLASH_OMEGA
 uint8_t enable_cheats = 1; // Cheats do nothing until they are activated in the menu.
 #else
 uint8_t enable_cheats = 0; // By default cheats are disabled (it's slightly faster)
@@ -174,16 +177,22 @@ bool save_settings() {
     "enable_norwrcheck=%u\n"
     "default_patcher=%u\n"
     "default_igmenu=%u\n"
-    "default_rtcpatch=%u\n"
+    RTCPATCH_SETTING "=%u\n"
     "default_rtctick=%u\n"
     "default_loadgame=%u\n"
     "default_savegame=%u\n"
     "prefer_directsave=%u\n"
+    #ifdef EZFLASH_OMEGA
+    "sleep_hotkey=%u\n"
+    #endif
     "default_rtcts=%lu\n",
     hotkey_combo, boot_bios_splash, save_path_default, save_path_nor_default,
     state_path_default, backup_sram_default, enable_cheats, use_slowld, use_fastew,
     use_verify_nor, (unsigned int)patcher_default, ingamemenu_default, rtcpatch_default,
     rtcspeed_default, autoload_default, autosave_default, autosave_prefer_ds,
+    #ifdef EZFLASH_OMEGA
+    sleep_combo,
+    #endif
     rtcvalue_default);
 
   UINT wrbytes;
@@ -225,6 +234,9 @@ static void parse_settings(void *usr, const char *var, const char *value) {
       const unsigned modval;
     } uintset[] = {
       { "hotkey_opt",           &hotkey_combo,          sizeof(hotkey_list)/sizeof(hotkey_list[0]) },
+      #ifdef EZFLASH_OMEGA
+      { "sleep_hotkey",         &sleep_combo,           sizeof(hotkey_list)/sizeof(hotkey_list[0]) + 1 },
+      #endif
       { "save_path_policy",     &save_path_default,     SaveDirCNT },
       { "save_path_nor_policy", &save_path_nor_default, SaveDirNORCNT },
       { "state_path_policy",    &state_path_default,    StateDirCNT },
@@ -341,6 +353,10 @@ static void parse_rom_load_settings(void *usr, const char *var, const char *valu
     rs->use_dsaving = valu & 1;
   else if (!strcmp(var, "patchmode"))
     rs->patch_policy = valu % PatchOptCNT;
+  #ifdef EZFLASH_OMEGA
+  else if (!strcmp(var, "savetype"))
+    rs->save_type = valu <= SaveTypeFlash1024K + 1 ? valu : 0;
+  #endif
 }
 
 static void parse_rom_launch_settings(void *usr, const char *var, const char *value) {
@@ -408,12 +424,18 @@ bool save_rom_settings(const char *fn, const t_rom_load_settings *rld, const t_r
       "rtc=%u\n"
       "directsaving=%u\n"
       "cheats=%u\n"
+      #ifdef EZFLASH_OMEGA
+      "savetype=%u\n"
+      #endif
       "rtcts=%u\n",
       rld->patch_policy,
       rld->use_igm ? 1 : 0,
       rld->use_rtc ? 1 : 0,
       rld->use_dsaving ? 1 : 0,
       rlh->use_cheats ? 1 : 0,
+      #ifdef EZFLASH_OMEGA
+      rld->save_type,
+      #endif
       (unsigned int)rlh->rtcts);
 
     UINT wrbytes;
