@@ -65,7 +65,12 @@ extern const uint32_t ingame_trampoline_payload_size;
 #define DIRSAVE_REQ_SPACE         (7*1024)     // Limited to 7KiB
 
 // Memory map for assets/objects in SDRAM
-#define ROM_OFF_SCRATCH           0x00000000     // At 0x08000000
+#ifdef EZFLASH_OMEGA
+  // PSRAM is seen through a window at 0x08800000 (assets/fonts fit in there).
+  #define ROM_OFF_SCRATCH         0x00800000     // At 0x08800000 [6MiB]
+#else
+  #define ROM_OFF_SCRATCH         0x00000000     // At 0x08000000
+#endif
 #define ROM_OFF_ASSETS_BASE       0x00E00000     // At 0x08E00000 [320KiB]
 #define ROM_OFF_PATCH_DB          0x00E50000     // At 0x08E50000 [192KiB]
 #define ROM_OFF_FONTS_BASE        0x00E80000     // At 0x08E80000 [1.5MiB]
@@ -83,8 +88,18 @@ extern const uint32_t ingame_trampoline_payload_size;
 #define ROM_FLASHFIRMW_ADDR     ((0x08000000 + ROM_OFF_FLAHFIRMW))
 #define ROM_FLASHMETA_ADDR      ((0x08000000 + ROM_OFF_FLASHMETA))
 
+#ifdef EZFLASH_OMEGA
+  // Games live in a different chip, use chip offsets instead (see ezomega_nor.c)
+  #undef ROM_FLASHMETA_ADDR
+  #define ROM_FLASHMETA_ADDR    0x00020000
+#endif
+
 #define FLASH_FIRMWARE_SIZE      0x00200000     // Max of 2MiB
-#define FLASH_METADATA_SIZE      0x00200000     // Max of 2MiB
+#ifdef EZFLASH_OMEGA
+  #define FLASH_METADATA_SIZE    0x00040000     // 256KiB
+#else
+  #define FLASH_METADATA_SIZE    0x00200000     // Max of 2MiB
+#endif
 
 #define SUPERFW_COMMENT_DOFFSET         (0xF0 - 0xC0)   // Offset within the ROM header!
 
@@ -290,6 +305,7 @@ unsigned load_nds(const char *filename, const void *dldi_driver);
 
 // Asset management
 const void *get_vfile_ptr(const char *fname);
+void fix_gba_header(volatile uint16_t *header);
 int get_vfile_size(const char *fname);
 
 // Test/validation stuff

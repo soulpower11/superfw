@@ -367,6 +367,8 @@ unsigned load_gba_rom(
   return 0;
 }
 
+#ifndef EZFLASH_OMEGA     // See ezomega_nor.c
+
 // Flashes a game to NOR patching it as necessary. This includes DirSav as well as IGM.
 NOINLINE
 unsigned flash_gba_nor(
@@ -609,4 +611,4 @@ unsigned load_extemu_rom(const char *fn, uint32_t fs, const t_emu_loader *ldinfo
   return 0;
 }
 
-
+#endif

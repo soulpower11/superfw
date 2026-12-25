@@ -609,6 +609,14 @@ START_FUNC(patch_flash_write_byte_directsave)
 END_FUNC(patch_flash_write_byte_directsave)
 
 
+// Switches to ARM mode, code must follow (and be 4 byte aligned).
+#ifdef EZFLASH_OMEGA
+  // Ensure that "bx pc" is word aligned, otherwise PC might end up unaligned.
+  #define TO_ARM_MODE()   .balign 4; bx pc; nop
+#else
+  #define TO_ARM_MODE()   bx pc
+#endif
+
 // RTC emulation implementation.
 // We (ab)use the CPU unused modes (UNDEF/ABORT) to store data in their SP/LR regs.
 //
@@ -650,7 +658,7 @@ START_FUNC(patch_rtc_gettimedate)
   push {r4, r5, lr}
 
   // Switch to ARM mode.
-  bx pc
+  TO_ARM_MODE()
 
 .balign 4
 .arm
@@ -825,7 +833,7 @@ START_FUNC(patch_rtc_setdatetime)
     cmp r3, $7
     bne 1b
 
-  bx pc                        // Switch to ARM mode
+  TO_ARM_MODE()
 
 .balign 4
 .arm
@@ -852,7 +860,7 @@ END_FUNC(patch_rtc_setdatetime)
 // Max size should be 156 bytes (78 insts)
 START_FUNC(patch_rtc_settime)
   push {r4, r5, lr}
-  bx pc                        // Switch to ARM mode
+  TO_ARM_MODE()
 
 .balign 4
 .arm
@@ -887,7 +895,7 @@ START_FUNC(patch_rtc_settime)
     cmp r3, $7
     bne 1b
 
-  bx pc                        // Switch to ARM mode
+  TO_ARM_MODE()
 
 .balign 4
 .arm

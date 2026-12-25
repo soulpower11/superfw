@@ -150,11 +150,16 @@ static int main_gba() {
   // This hangs on failure since it is fatal.
   init_sdcard_and_mount();
 
+  #ifdef EZFLASH_OMEGA
+  // SRAM is not used yet: the cart mirrors it to the SD card on its own.
+  int sram_tres = -1;
+  #else
   // Check if we need to save SRAM before doing anything else.
   check_pending_saves();
 
   // Check if there's a pending SRAM test and perform it.
   int sram_tres = check_peding_sram_test();
+  #endif
 
   // Load settings files
   load_settings();

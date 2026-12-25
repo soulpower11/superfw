@@ -63,6 +63,12 @@ bool program_sram_dump(const char *save_filename, unsigned backup_count);
 // Erases the SRAM (using ones since it seems to be the most common mem type)
 void erase_sram();
 
+// Creates a contiguous copy of a file (or an empty one, filled with ones).
+bool copy_save_contiguous_file(const char *fn, const char *dest, unsigned size);
+
+// Replaces a .sav file with its .tmp.sav version, keeping some backups.
+bool rotate_savefile(const char *templ_fn, unsigned max_backups);
+
 // Check a contiguous file and return its LBA address
 bool file_is_contiguous(const char *fn, LBA_t *lba);
 

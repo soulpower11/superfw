@@ -393,8 +393,10 @@ bool patch_apply_rom(
     apply_patch_ops(buffer, bufsize, baseaddr, ops, pdata->wcnt_ops, pdata->prgs, &psi);
   ops += pdata->wcnt_ops;
 
-  // Apply save patches
+  // Apply save patches (the Omega emulates the original save chips instead)
+  #ifndef EZFLASH_OMEGA
   apply_patch_ops(buffer, bufsize, baseaddr, ops, pdata->save_ops, pdata->prgs, &psi);
+  #endif
   ops += pdata->save_ops;
 
   // Apply optional patches, they are placed right after.

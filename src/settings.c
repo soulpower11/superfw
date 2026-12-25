@@ -106,7 +106,14 @@ uint8_t autoload_default = 1;
 uint8_t autosave_default = 1;
 uint8_t autosave_prefer_ds = 1;
 uint8_t ingamemenu_default = 1;
-uint8_t rtcpatch_default = 1;
+#ifdef EZFLASH_OMEGA
+  // The cart has a real RTC, emulation is just a fallback (ie. empty battery)
+  #define RTCPATCH_SETTING  "default_emurtc"
+  uint8_t rtcpatch_default = 0;
+#else
+  #define RTCPATCH_SETTING  "default_rtcpatch"
+  uint8_t rtcpatch_default = 1;
+#endif
 uint8_t rtcspeed_default = 3;
 
 uint32_t rtcvalue_default = 45568800U;
@@ -197,7 +204,7 @@ static void parse_settings(void *usr, const char *var, const char *value) {
       { "enable_slowld",     &use_slowld },
       { "enable_fastewram",  &use_fastew },
       { "enable_norwrcheck", &use_verify_nor },
-      { "default_rtcpatch",  &rtcpatch_default },
+      { RTCPATCH_SETTING,    &rtcpatch_default },
       { "default_loadgame",  &autoload_default },
       { "default_savegame",  &autosave_default },
       { "prefer_directsave", &autosave_prefer_ds },

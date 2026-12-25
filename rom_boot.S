@@ -55,7 +55,11 @@
 #define ASSETS_ADDR      0x08E00000     @ Where assets (emu/menu) live (320KiB)
 #define PATCH_DB_ADDR    0x08E50000     @ Where patch db lives (192KiB)
 #define FONT_BASE_ADDR   0x08E80000     @ Unpacked font glyph database (1.5MiB)
-#define SCRATCH_ADDR     0x08000000     @ Uses this temp area for font decompression
+#ifdef EZFLASH_OMEGA
+  #define SCRATCH_ADDR   0x08A00000     @ Skip the 2MiB where our own image might be
+#else
+  #define SCRATCH_ADDR   0x08000000     @ Uses this temp area for font decompression
+#endif
 
 #define REG_IO_BASE      0x04000000
 #define REG_DISPCNT      0x04000000
@@ -75,6 +79,13 @@
 #define REG_VRAMCNT_ABCD 0x04000240
 
 #define REG_IPCSYNC      0x04000180
+
+@ Assets are linked at 0x08000000, but the Omega might show them elsewhere.
+#ifdef EZFLASH_OMEGA
+  #define REBASE_SRC(reg)  add reg, reg, r12
+#else
+  #define REBASE_SRC(reg)
+#endif
 
 #define ROUND_UP2(x, a) ( (((x) + (a) - 1) & (~(a - 1))) )
 
@@ -179,7 +190,11 @@ main:
   @ Do not use pool loads in this first KiB!
   mov r0, $GAMEPAK_BASEADDR
   mov r1, $WRAM_BOOTM_ADDR
+  #ifdef EZFLASH_OMEGA
+  mov r2, $(3072 / 4 / 4)     @ The mapping is sane at boot, copy it all.
+  #else
   mov r2, $(1024 / 4 / 4)
+  #endif
   1:
     ldmia r0!, {r4, r5, r6, r7}
     stmia r1!, {r4, r5, r6, r7}
@@ -206,6 +221,23 @@ main:
     bne 1b
   #endif
 
+#ifdef EZFLASH_OMEGA
+  bl ez_map_kernel
+
+  @ Find where our image is, place its offset in r12. Loaded as a game it lives
+  @ in PSRAM (now at 0x08800000), as a kernel it would still be at 0x08000000.
+  mov r12, $0
+  mov r0, $GAMEPAK_BASEADDR
+  mov r1, $WRAM_BOOTM_ADDR
+  mov r2, $(1024 / 4)
+  1:
+    ldr r3, [r0], #4
+    ldr r4, [r1], #4
+    cmp r3, r4
+    movne r12, $0x00800000
+    subs r2, $1
+    bne 1b
+#else
   @ Figure out whether this payload is running on FW flash or on SDRAM.
   @ Place the mode (0x4 for flash or 0x5 for sdram) in r12
   mov r0, $GAMEPAK_BASEADDR
@@ -248,6 +280,8 @@ main:
     subs r2, $1
     bne 1b
 
+#endif
+
 _main_end:
 
   @ Check if we are running on GBA or NDS, since the startup changes significantly.
@@ -261,7 +295,9 @@ _main_end:
   ldr r0, [r0]
   ldr r1, [r1]
   cmp r0, r1
+  #ifndef EZFLASH_OMEGA
   bne nds_boot_detected  @ They are different, therefore we have an NDS device
+  #endif
 
 
   @ Initialize the GBA screen and display the logo while we boot/unpack
@@ -319,6 +355,7 @@ _main_end:
 
   @ Uncompress/extract the font glyphs. This supports any size.
   ldr r0, =font_start
+  REBASE_SRC(r0)
   #if defined(COMPRESS_FONTS)
     mov r2, $((font_end - font_start + 2047) / 2048)
     mov r1, $SCRATCH_ADDR
@@ -339,6 +376,7 @@ _main_end:
     mov r0, r12
     bl set_sd_mode                     @ Switch to source map
     ldr r1, =patches_start
+    REBASE_SRC(r1)
     mov r0, $0x02000000
     bl upkr_unpack                     @ Decompress to EWRAM
     add r4, r0, $3
@@ -350,6 +388,7 @@ _main_end:
     swi 0x0C0000                       @ Copy decompressed data to SDRAM
   #else
     ldr r0, =patches_start
+    REBASE_SRC(r0)
     ldr r1, =PATCH_DB_ADDR
     mov r2, $((patches_end - patches_start + 2047) / 2048)
     bl sdram_copy                      @ Copy patches directly
@@ -357,6 +396,7 @@ _main_end:
 
   @ Go ahead and copy assets to SDRAM locations.
   ldr r0, =assets_start
+  REBASE_SRC(r0)
   mov r1, $ASSETS_ADDR
   mov r2, $((assets_end - assets_start + 2047) / 2048)
   bl sdram_copy
@@ -368,9 +408,11 @@ _main_end:
   #if defined(COMPRESS_FIRMWARE)
     ldr r0, =FWPAYLOAD_ADDR
     ldr r1, =payload_ewram
+    REBASE_SRC(r1)
     bl upkr_unpack
   #else
     ldr r0, =payload_ewram
+    REBASE_SRC(r0)
     ldr r1, =FWPAYLOAD_ADDR
     mov r2, $(ROUND_UP2(((payload_ewram_end - payload_ewram) / 4), 256))
     swi 0x0C0000
@@ -438,6 +480,42 @@ sdram_copy:
   bl set_sd_mode
   bx r9
 
+#ifdef EZFLASH_OMEGA
+@ Both the kernel flash and PSRAM are visible at once, nothing to switch.
+set_sd_mode:
+  bx lr
+
+@ Maps the kernel page, disables the SD interface, selects PSRAM window 0.
+ez_map_kernel:
+  mov r9, lr
+  ldr r0, =0x09880000
+  ldr r1, =0x8002
+  bl ez_write_reg
+  ldr r0, =0x09400000
+  mov r1, $0
+  bl ez_write_reg
+  ldr r0, =0x09860000
+  mov r1, $0
+  bl ez_write_reg
+  bx r9
+
+@ r0: register, r1: value
+ez_write_reg:
+  mov r2, $0xD200
+  mov r3, $0x1500
+  ldr r4, =0x09FE0000
+  strh r2, [r4]
+  mov r4, $0x08000000
+  strh r3, [r4]
+  add r4, $0x20000
+  strh r2, [r4]
+  add r4, $0x20000
+  strh r3, [r4]
+  strh r1, [r0]
+  ldr r4, =0x09FC0000
+  strh r3, [r4]
+  bx lr
+#else
 @ Sets the Supercard map mode
 @ r0: mode
 set_sd_mode:
@@ -448,6 +526,7 @@ set_sd_mode:
   strh r0, [r1, #-2]
   strh r0, [r1, #-2]
   bx lr
+#endif
 
 
 @ NDS boot codepath
@@ -764,7 +843,7 @@ assets_start:
   .word 0
 assets_end:
 
-#if defined(SUPPORT_NORGAMES)
+#if defined(SUPPORT_NORGAMES) && !defined(EZFLASH_OMEGA)
   // We place a mirror copy of the DirSave payload so it can be used by NOR games.
   .org 0x00190000
   .incbin "directsave.payload"

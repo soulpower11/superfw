@@ -29,6 +29,9 @@
 #include "common.h"
 #include "save.h"
 #include "nanoprintf.h"
+#ifdef EZFLASH_OMEGA
+  #include "ezomega.h"
+#endif
 
 #pragma GCC optimize ("Os")
 
@@ -39,7 +42,9 @@
 #define SRAM_CHIP_SIZE      (128*1024)
 
 // SuperChis maps SRAM bank separatedly (not shared with read/write bit)
-#ifdef SUPERCHIS_IO
+#if defined(EZFLASH_OMEGA) && !defined(NO_SUPERCARD_INIT)   // Not for the IGM (yet)
+  #define SRAM_MAP_BANK(bank) ez_set_rampage((bank) * 0x10)
+#elif defined(SUPERCHIS_IO)
   #define SRAM_MAP_BANK(bank) sram_superchis_bank((bank))
 #else
   #define SRAM_MAP_BANK(bank) set_supercard_mode(MAPPED_SDRAM, (bank) ? true : false, true)

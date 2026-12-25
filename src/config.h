@@ -26,7 +26,11 @@
 // Config config maximum values here and there
 #define MAX_FN_LEN                 256
 #define FLASHG_MAXFN_CNT           32            // No more than 32 games in NOR
-#define BROWSER_MAXFN_CNT     (16*1024)
+#ifdef EZFLASH_OMEGA
+  #define BROWSER_MAXFN_CNT    (6*1024)          // Limited by the PSRAM window
+#else
+  #define BROWSER_MAXFN_CNT   (16*1024)
+#endif
 #define RECENT_MAXFN_CNT          (200)
 
 #define MAX_BACKUP_CNT             16
