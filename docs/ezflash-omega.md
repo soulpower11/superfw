@@ -66,6 +66,20 @@ Hardware notes
  - Never write to the save memory pages used by EZ-Flash's save states (0x40-0xAF)
    without a file map for them, the cart would write them somewhere in the SD card.
 
+Cheats
+------
+
+Besides SuperFW's cheat files, EZ-Flash's files (and its cheat library) are supported. The
+first one that exists (and has any cheats) is used:
+
+ - Next to the ROM, with the same name and `.cht` extension.
+ - `/.superfw/cheats/GAMEID-VV.cht`
+ - `/CHEAT/`, with the same name as the ROM.
+ - The cheat library (`/CHEAT/GameID2cht.bin` and `/CHEAT/Eng/`), using the game code.
+
+Any of them can use any of the formats. Cheats are activated using the in-game menu. If a
+game does not have enough free space for all the cheats only the first ones are loaded.
+
 Known limitations
 -----------------
 

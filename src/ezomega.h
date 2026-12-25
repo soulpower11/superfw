@@ -70,6 +70,12 @@ unsigned ez_launch_nor(
   const char *savefn, t_sram_load_policy loadp, t_sram_save_policy savep,
   const t_rtc_info *rtcinfo);
 
+// Loads the cheats for a game, supports EZ-Flash's cheat library. Returns its size (or negative)
+int ez_find_cheats(const char *fn, const char *gcode, uint8_t version, char *path, unsigned pathsize, uint8_t *buffer, unsigned maxsize);
+// Drops some cheats (the last ones) until they fit, returns the new size.
+unsigned ez_trim_cheats(uint8_t *buffer, unsigned size, bool (*fits)(unsigned size));
+int ez_read_cheats(uint8_t *buffer, unsigned maxsize, const char *fn);
+
 // Reduced version of the font pack, for the in-game menu.
 unsigned ez_small_font_size();
 void ez_write_small_font(uint32_t offset, const uint8_t *cheats, unsigned cheats_size);

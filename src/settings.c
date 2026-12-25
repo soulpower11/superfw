@@ -100,7 +100,11 @@ uint8_t state_path_default = StateSavestateDir;
 uint8_t backup_sram_default = 0;  // Number of older SRAM save to keep as backup
 
 uint8_t hotkey_combo = 0;  // Hotkey Combo number
+#ifdef EZFLASH_OMEGA
+uint8_t enable_cheats = 1; // Cheats do nothing until they are activated in the menu.
+#else
 uint8_t enable_cheats = 0; // By default cheats are disabled (it's slightly faster)
+#endif
 
 uint8_t autoload_default = 1;
 uint8_t autosave_default = 1;

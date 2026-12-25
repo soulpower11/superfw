@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <string.h>
 #include <assert.h>
 
@@ -68,7 +69,108 @@ const struct {
   { "Write 2", 3, cheat6, cheat6_extra, 2 },
 };
 
+// EZ-Flash's cheat files (values are the memory contents after running the cheats)
+unsigned ez_trim_cheats(uint8_t *buffer, unsigned size, bool (*fits)(unsigned size));
+int ez_read_cheats(uint8_t *buffer, unsigned maxsize, const char *fn);
+bool check_file_exists(const char *fn) { return false; }
+
+static uint8_t ewram[256*1024], iwram[32*1024];
+
+static uint8_t *memptr(uint32_t addr) {
+  assert((addr >> 24) == 2 || (addr >> 24) == 3);
+  return (addr >> 24) == 2 ? &ewram[addr & 0x3FFFF] : &iwram[addr & 0x7FFF];
+}
+
+// Runs the n-th cheat, returns the number of bytes that it writes (or negative if there's no such cheat).
+static int run_cheat(const uint8_t *buf, int size, unsigned num, const char *title) {
+  memset(ewram, 0xEE, sizeof(ewram));
+  memset(iwram, 0xEE, sizeof(iwram));
+  const uint8_t *p = &buf[4], *end = &buf[size];
+  for (; p < end; num--) {
+    const t_cheathdr *h = (t_cheathdr*)p;
+    const uint8_t *c = &h->data[h->slen * 4];
+    p = &c[h->codelen * 8];
+    assert(p <= end && !h->enabled);
+    if (num)
+      continue;
+    assert(!strcmp((char*)h->data, title));
+    int cnt = 0;
+    while (1) {
+      const t_cheat_predec *pc = (t_cheat_predec*)c;
+      if (!pc->opcode)
+        break;
+      if (pc->opcode == 3 * 2) {
+        *memptr(pc->address) = pc->value;
+        cnt++;
+      } else {
+        assert(!(pc->address & 1));
+        const unsigned bytes = pc->opcode == 5 * 2 ? pc->value * 2 : 2;
+        assert(pc->opcode == 5 * 2 || pc->opcode == 8 * 2);
+        for (unsigned i = 0; i < bytes; i++)      // Each payload block has six bytes
+          *memptr(pc->address + i) = pc->opcode == 5 * 2 ? c[8 + (i / 6) * 8 + i % 6] : pc->value >> (i * 8);
+        cnt += bytes;
+      }
+      c += pc->blen;
+    }
+    assert(c + 8 == p);
+    return cnt;
+  }
+  return -1;
+}
+
+static unsigned maxfit;
+static bool size_fits(unsigned size) { return size <= maxfit; }
+
+static void test_ezflash() {
+  static uint32_t tmp32[32*1024/4];
+  uint8_t *tmp = (uint8_t*)tmp32;
+
+  int ret = ez_read_cheats(tmp, sizeof(tmp32), "data/ezflash1.cht");
+  assert(ret > 0 && tmp32[0] == 4);
+  assert(run_cheat(tmp, ret, 0, "Infinite lives") == 3);
+  assert(iwram[0x1D34] == 4 && ewram[0x1E90] == 0x63 && ewram[0x1E91] == 0);
+  assert(run_cheat(tmp, ret, 1, "Weapons = all: Sword") == 11);
+  for (unsigned i = 0; i < 10; i++)
+    assert(ewram[3 + i] == i + 1);
+  assert(iwram[0x1FFF] == 0xFF);
+  assert(run_cheat(tmp, ret, 2, "Weapons = all: Axe") == 2);
+  assert(iwram[2] == 0xFF && iwram[0x1000] == 1);
+  assert(run_cheat(tmp, ret, 3, "Caf? \xc3\xa9: OFF") == 1);
+  assert(run_cheat(tmp, ret, 4, "") < 0);
+
+  ret = ez_read_cheats(tmp, sizeof(tmp32), "data/ezflash2.cht");
+  assert(ret > 0 && tmp32[0] == 1);
+  assert(run_cheat(tmp, ret, 0, "Last") == 2);
+  assert(ewram[0x100] == 1 && ewram[0x200] == 2);
+
+  ret = ez_read_cheats(tmp, sizeof(tmp32), "data/ezflash3.cht");
+  assert(ret > 0 && tmp32[0] == 2);
+  assert(run_cheat(tmp, ret, 0, "Big") == 700);
+  for (unsigned i = 0; i < 700; i++)
+    assert(ewram[i] == (i & 255));
+  assert(run_cheat(tmp, ret, 1, "Last") == 1);
+
+  // Trim the last cheat(s)
+  maxfit = ret;
+  assert(ez_trim_cheats(tmp, ret, size_fits) == ret && tmp32[0] == 2);
+  maxfit = ret - 1;
+  ret = ez_trim_cheats(tmp, ret, size_fits);
+  assert(ret > 700 && ret <= maxfit && tmp32[0] == 1);
+  assert(run_cheat(tmp, ret, 0, "Big") == 700 && run_cheat(tmp, ret, 1, "") < 0);
+  maxfit = 100;
+  assert(!ez_trim_cheats(tmp, ret, size_fits) && !tmp32[0]);
+
+  // Not enough space
+  assert(ez_read_cheats(tmp, 512, "data/ezflash3.cht") < 0);
+  // SuperFW's files still work
+  assert(ez_read_cheats(tmp, sizeof(tmp32), "data/test.cht") > 0);
+  assert(tmp32[0] == sizeof(expected)/sizeof(expected[0]));
+  assert(ez_read_cheats(tmp, sizeof(tmp32), "data/bad1.cht") < 0);
+}
+
 int main() {
+  test_ezflash();
+
   uint8_t tmp[32*1024];
 
   // Check for corner cases

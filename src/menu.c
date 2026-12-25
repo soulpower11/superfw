@@ -16,6 +16,10 @@
  * <http://www.gnu.org/licenses/>.
  */
 
+#ifdef EZFLASH_OMEGA
+#pragma GCC optimize ("Os")        // Memory is a bit tight, and this code is not that critical.
+#endif
+
 #include <string.h>
 
 #include "compiler.h"
@@ -473,7 +477,7 @@ inline bool isascii(char code) {
 }
 
 // Uses the FAT attribute and also the unix filename convention.
-inline bool ishidden(const t_centry *e) {
+static inline bool ishidden(const t_centry *e) {
   return (e->attr & AM_HID) || e->fname[0] == '.';
 }
 
@@ -638,12 +642,31 @@ static const t_patch * get_game_patch(const t_load_gba_info *info) {
          info->patch_type == PatchEngine   && info->patches_cache_found ? &info->patches_cache : NULL;
 }
 
+#ifdef EZFLASH_OMEGA
+static const t_load_gba_info *fit_info;
+
+static bool menu_fits(unsigned cheats_size) {
+  uint32_t off, size, tramp;
+  return ez_find_igm_space(fit_info->romh.gcode, fit_info->romfs, get_game_patch(fit_info), cheats_size,
+                           fit_info->blankoff, &off, &size, &tramp);
+}
+#endif
+
 bool ingame_menu_avail_sdram(const t_load_gba_info *info) {
   const t_patch *p = get_game_patch(info);
   #ifdef EZFLASH_OMEGA
-  uint32_t off, size, tramp;
-  return p && p->irqh_ops > 0 && ez_find_igm_space(info->romh.gcode, info->romfs, p, spop.p.load.l.cheats_size,
-                                                   info->blankoff, &off, &size, &tramp);
+  if (!p || !p->irqh_ops)
+    return false;
+  fit_info = info;
+  if (menu_fits(spop.p.load.l.cheats_size))
+    return true;
+  if (!spop.p.load.l.cheats_size || !menu_fits(0))
+    return false;
+  // Some big games have very little space, use as many cheats as possible.
+  spop.p.load.l.cheats_size = ez_trim_cheats((uint8_t*)(ROM_FONTBASE_U8 + font_block_size()), spop.p.load.l.cheats_size, menu_fits);
+  if (!spop.p.load.l.cheats_size)
+    spop.p.load.l.cheats_found = false;
+  return true;
   #endif
 
   // Necessary size to load the IGM (+fonts +cheats)
@@ -797,6 +820,13 @@ static void prepare_gba_cheats(const char *gcode, uint8_t ver, t_load_gba_lcfg *
   data->cheats_size = 0;
   data->cheats_found = false;
   if (enable_cheats) {
+    #ifdef EZFLASH_OMEGA
+    // Load the cheats to the ROM area, just after the font pack.
+    const int cheatsz = ez_find_cheats(fn, gcode, ver, data->cheatsfn, sizeof(data->cheatsfn),
+                                       (uint8_t*)(ROM_FONTBASE_U8 + font_block_size()), 1536*1024 - font_block_size());
+    data->cheats_found = cheatsz > 0;
+    data->cheats_size = MAX(cheatsz, 0);
+    #else
     strcpy(data->cheatsfn, fn);
     replace_extension(data->cheatsfn, ".cht");
     data->cheats_found = check_file_exists(data->cheatsfn);
@@ -822,6 +852,7 @@ static void prepare_gba_cheats(const char *gcode, uint8_t ver, t_load_gba_lcfg *
 
       WRITE_LOG("Loaded cheats returned %d", cheatsz);
     }
+    #endif
   }
   data->use_cheats = enable_cheats && data->cheats_found && prefer_cheats;
 }

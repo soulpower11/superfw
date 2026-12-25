@@ -1,0 +1,22 @@
+﻿[Infinite lives]
+ON=41D34,4;1E90,63,0
+# comment ; [x]
+[Weapons = all]
+Sword=3,1,2,3,4,5,6,7,8,
+9,A;
+; 41FFF,FF
+Axe=40002,FF;03001000,1
+[Broken]
+ON=zz,1
+[Empty]
+ON=
+/* some
+[Hidden]
+ON=1,1
+*/
+[Caf� é]
+OFF=5,1
+[GameInfo]
+Name=Test
+[After]
+ON=1,1
