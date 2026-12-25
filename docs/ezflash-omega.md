@@ -41,8 +41,7 @@ How it differs from the Supercard version
  - WAITCNT patches are not needed.
  - ROM loading: the cart copies the ROM from the SD card, given a list of sectors.
    Some sectors are checked afterwards, and the slow path is used if that fails.
-   The cart can write past the end of the ROM, so the in-game menu is saved to the SD
-   card first, and restored afterwards.
+   The in-game menu is saved to the SD card first, and restored if anything damages it.
  - RTC: the clock in the cart is used by default. The emulated clock is optional.
  - NOR games live in a separate 64MiB chip, never in the kernel chip.
  - Fire Emblem, Classic NES and a few others use patches from EZ-Flash's kernel.
@@ -57,6 +56,8 @@ Hardware notes
  - DMA between two cart addresses does not work, data must go through RAM.
  - Games up to 16MiB with EEPROM have it mapped over the whole upper 16MiB, nothing
    else can be placed there.
+ - Disable the automatic saving before touching the save memory. The cart might still be
+   using the save file (its sectors) of the previous game.
  - Never write to the save memory pages used by EZ-Flash's save states (0x40-0xAF)
    without a file map for them, the cart would write them somewhere in the SD card.
 

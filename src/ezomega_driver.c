@@ -264,6 +264,14 @@ unsigned sdcard_init(t_card_info *info) {
   ez_set_psram_window(0);
   ez_set_rampage(0);
 
+  // Whoever launched us (EZ-Flash's kernel, or a game that was reset) leaves the cart
+  // mirroring the save memory to some file, using its size and sectors. Let it finish
+  // any pending write and then disable it. Otherwise setting up the save memory for
+  // another game would overwrite that file, and whatever comes after it!
+  ez_sd_wait_idle();
+  ez_set_sdcontrol(EZ_SD_OFF);
+  ez_set_autosave(0);
+
   // When booted as the cart's kernel the card might need some time.
   uint16_t tmp[256];
   for (unsigned i = 0; i < 20; i++) {
