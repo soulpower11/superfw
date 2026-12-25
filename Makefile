@@ -12,7 +12,7 @@ COMPRESSION_RATIO ?= 4
 
 GLOBAL_DEFINES = -D__GBA__
 
-# BOARD can be "sd", "lite", "chis"
+# BOARD can be "sd", "lite", "chis", "ezomega"
 BOARD ?= sd
 
 ifeq ($(BOARD),lite)
@@ -33,6 +33,14 @@ else ifeq ($(BOARD),chis)
   # Can't be over 2MiB (hardlimit)
   MAXFSIZE = 2048
   FWFLAVOUR = "Chis"
+else ifeq ($(BOARD),ezomega)
+  # EZ-Flash Omega (original, not DE). Experimental!
+  GLOBAL_DEFINES += -DEZFLASH_OMEGA -DSUPPORT_NORGAMES
+  BUNDLE_GBC_EMULATOR = 1
+  COMPRESS_FIRMWARE = 1
+  # The bootloader supports kernels up to 2MiB.
+  MAXFSIZE = 1024
+  FWFLAVOUR = "Omega"
 else
   $(error No valid board specified in BOARD)
 endif
@@ -69,6 +77,12 @@ ifeq ($(BUNDLE_OTHER_EMULATORS),1)
 endif
 
 BASEFLAGS=$(GLOBAL_DEFINES) -mcpu=arm7tdmi -mtune=arm7tdmi
+
+ifeq ($(BOARD),ezomega)
+  # GCC (13.2 at least) miscompiles Thumb code with this optimization on: small
+  # functions return using "pop {r1}; bx r1" but callers assume r1 is preserved.
+  BASEFLAGS += -fno-ipa-ra
+endif
 
 CFLAGS=-O2 -ggdb \
        $(BASEFLAGS) $(PAYLOADFLAGS) \
@@ -167,6 +181,13 @@ INFILES=src/gba_ewram_crt0.S \
         src/nanoprintf.c \
         src/fonts/font_render.c \
         ${FATFSFILES}
+
+ifeq ($(BOARD),ezomega)
+  INFILES := $(filter-out src/flash.c src/supercard_%,$(INFILES)) \
+             src/ezomega_driver.c src/ezomega_loader.c src/ezomega_rtc.c src/ezomega_font.c \
+             src/ezomega_nor.c src/ezomega_special.c
+  MENUFILES := $(filter-out src/supercard_%,$(MENUFILES)) src/ezomega_driver.c
+endif
 
 all:	$(FWBINFILES) $(BIEMUFILES) directsave.payload ingame_trampoline.payload
 	# Wrap the firmware around a ROM->EWRAM loader
