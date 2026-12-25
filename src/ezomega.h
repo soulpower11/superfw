@@ -24,19 +24,7 @@
 #include "common.h"
 #include "emu.h"
 #include "patchengine.h"
-
-// EZ-Flash Omega cart paging. Register semantics taken from EZ-Flash's own
-// (Apache-2.0) omega-kernel sources.
-//
-//  Kernel page (0x8002): 0x08000000 kernel NOR, 0x08800000 8MiB PSRAM window,
-//                        0x09000000 game NOR window.
-//  Game page (0x200):    0x08000000 the whole 32MiB PSRAM, read-only! Writes need
-//                        the kernel page, so switching must be done from RAM.
-
-#define EZ_PAGE_KERNEL       0x8002
-#define EZ_PAGE_PSRAM        0x0200
-#define EZ_PSRAM_WINDOW      0x08800000
-#define EZ_PSRAM_WINSIZE     0x00800000
+#include "ezomega_regs.h"
 
 void ez_set_rompage(uint16_t page);
 void ez_set_psram_window(unsigned winnum);     // 8MiB steps: 0 to 3
@@ -67,10 +55,12 @@ bool ez_nor_foreign();                   // NOR contains games written by EZ-Fla
 bool ez_nor_wipe();
 unsigned ez_nor_write_game(
   const char *fn, uint32_t fs, const t_rom_header *hdr, const t_patch *ptch,
-  bool rtc_patches, unsigned startblk, unsigned numblks, uint8_t *attrs, progress_fn progress);
+  bool rtc_patches, uint32_t romsz, uint32_t trampoff,     // No menu if the offset is zero
+  unsigned startblk, unsigned numblks, uint8_t *attrs, progress_fn progress);
 // Makes a backup of the kernel, returns its file name (64 byte buffer)
 bool ez_backup_kernel(char *kernelfn, progress_fn progress);
 unsigned ez_launch_nor(
+  const char *fn, bool ingame_menu,
   const uint8_t *gcode, unsigned startblk, unsigned numblks, int save_type, bool manual_save,
   const char *savefn, t_sram_load_policy loadp, t_sram_save_policy savep,
   const t_rtc_info *rtcinfo);
@@ -80,14 +70,26 @@ unsigned ez_small_font_size();
 void ez_write_small_font(uint32_t offset, const uint8_t *cheats, unsigned cheats_size);
 
 // Finds some space (in PSRAM) for the in-game menu, returns false if it won't fit.
-bool ez_find_igm_space(const uint8_t *gcode, uint32_t fs, const t_patch *ptch, unsigned cheats_size, uint32_t *offset, uint32_t *size);
+// If the game cannot see the menu, it uses a trampoline and also returns its ROM offset.
+// blankoff is some unused area of the ROM (see ez_rom_blankspace)
+bool ez_find_igm_space(
+  const uint8_t *gcode, uint32_t fs, const t_patch *ptch, unsigned cheats_size, uint32_t blankoff,
+  uint32_t *offset, uint32_t *size, uint32_t *trampoff);
+// Same for NOR games: finds some space for the trampoline, might make the game bigger.
+bool ez_find_nor_igm_space(
+  const uint8_t *gcode, uint32_t fs, const t_patch *ptch, uint32_t blankoff,
+  uint32_t *romsize, uint32_t *trampoff);
+uint32_t ez_rom_blankspace(const char *fn, uint32_t fs);
+
+// In-game menu trampoline (ezomega_trampoline.S)
+extern const uint32_t ez_trampoline[], ez_trampoline_size;
 
 // These only return on error.
 unsigned ez_launch_gba(
   const char *fn, uint32_t fs, const t_rom_header *hdr, const t_patch *ptch,
   const char *savefn, t_sram_load_policy loadp, t_sram_save_policy savep,
   const t_rtc_info *rtcinfo,                   // Emulates the RTC if not NULL
-  bool ingame_menu, unsigned cheats_size,
+  bool ingame_menu, uint32_t blankoff, unsigned cheats_size,
   progress_fn progress);
 unsigned ez_launch_emu(
   const char *fn, uint32_t fs, const t_emu_loader *ldinfo,

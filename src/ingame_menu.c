@@ -58,6 +58,7 @@ extern uint32_t savefile_backups;                // Num of save backups to creat
 extern uint32_t scratch_base, scratch_size;      // Space to write snapshots (in memory)
 #ifdef EZFLASH_OMEGA
 extern uint32_t omega_game_delta;                // Window address to game address
+extern uint32_t omega_game_page;                 // ROM page used by the game
 #endif
 extern uint32_t spill_addr;                      // Spill buffer that gets reloaded on IGM exit
 extern char savefile_pattern[256];
@@ -810,7 +811,7 @@ void clear_and_reset();
 
 void reset_game() {
   ez_set_psram_window(0);
-  ez_set_rompage(EZ_PAGE_PSRAM);
+  ez_set_rompage(omega_game_page);
   clear_and_reset();
 }
 

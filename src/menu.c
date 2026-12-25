@@ -262,6 +262,7 @@ typedef struct {
   bool use_dsaving;                   // Whether we use direct-saving mode
   bool ingame_menu_enabled;           // Enable the in-game menu.
   bool rtc_patch_enabled;             // Patch for RTC workarounds.
+  uint32_t blankoff;                  // Offset of some unused area in the ROM (or zero)
 } t_load_gba_info;
 
 typedef struct {
@@ -637,8 +638,9 @@ static const t_patch * get_game_patch(const t_load_gba_info *info) {
 bool ingame_menu_avail_sdram(const t_load_gba_info *info) {
   const t_patch *p = get_game_patch(info);
   #ifdef EZFLASH_OMEGA
-  uint32_t off, size;
-  return p && p->irqh_ops > 0 && ez_find_igm_space(info->romh.gcode, info->romfs, p, spop.p.load.l.cheats_size, &off, &size);
+  uint32_t off, size, tramp;
+  return p && p->irqh_ops > 0 && ez_find_igm_space(info->romh.gcode, info->romfs, p, spop.p.load.l.cheats_size,
+                                                   info->blankoff, &off, &size, &tramp);
   #endif
 
   // Necessary size to load the IGM (+fonts +cheats)
@@ -656,11 +658,12 @@ bool ingame_menu_avail_sdram(const t_load_gba_info *info) {
 }
 
 bool ingame_menu_avail_flash(const t_load_gba_info *info) {
-  #ifdef EZFLASH_OMEGA
-  return false;     // Not supported yet
-  #endif
-
   const t_patch *p = get_game_patch(info);
+
+  #ifdef EZFLASH_OMEGA
+  uint32_t size, tramp;
+  return p && p->irqh_ops > 0 && ez_find_nor_igm_space(info->romh.gcode, info->romfs, p, info->blankoff, &size, &tramp);
+  #endif
 
   // Checks if the ROM is small enough so the last 4MiB block can be remapped.
   if (info->romfs > MAX_GBA_ROM_SIZE - NOR_BLOCK_SIZE) {
@@ -770,6 +773,10 @@ static bool prepare_gba_info(
         (info->patch_type == PatchEngine   && !info->patches_cache_found))
       info->patch_type = PatchNone;
   }
+
+  #ifdef EZFLASH_OMEGA
+  info->blankoff = ez_rom_blankspace(fn, fs);
+  #endif
 
   // Fill defaults as requested if possible.
   bool allowds = load_sdram ? dirsav_avail_sdram(info) : dirsav_avail_flash(info);
@@ -2556,7 +2563,7 @@ static void keypress_popup_loadgba(unsigned newkeys) {
                     spop.p.load.l.sram_save_type,
                     spop.p.load.i.rtc_patch_enabled ? &(t_rtc_info){
                       .timestamp = spop.p.load.l.rtcval, .ts_step = rtcspeed_default } : NULL,
-                    spop.p.load.i.ingame_menu_enabled,
+                    spop.p.load.i.ingame_menu_enabled, spop.p.load.i.blankoff,
                     spop.p.load.l.use_cheats ? spop.p.load.l.cheats_size : 0,
                     loadrom_progress);
       spop.alert_msg = (lerr == ERR_NO_PAYLOAD_SPACE) ? "No space for the in-game menu"
@@ -2694,7 +2701,12 @@ static void keypress_popup_norwrite(unsigned newkeys) {
       // Check whether we have enough space.
       unsigned blkcnt = (spop.p.norwr.i.romfs + NOR_BLOCK_SIZE - 1) / NOR_BLOCK_SIZE;
       #ifdef EZFLASH_OMEGA
-      blkcnt = DIV_ROUND_UP(ez_effective_romsize(spop.p.norwr.i.romh.gcode, spop.p.norwr.i.romfs), NOR_BLOCK_SIZE);
+      uint32_t norsize = ez_effective_romsize(spop.p.norwr.i.romh.gcode, spop.p.norwr.i.romfs), trampoff = 0;
+      if (spop.p.norwr.i.ingame_menu_enabled &&
+          !ez_find_nor_igm_space(spop.p.norwr.i.romh.gcode, spop.p.norwr.i.romfs, get_game_patch(&spop.p.norwr.i),
+                                 spop.p.norwr.i.blankoff, &norsize, &trampoff))
+        spop.p.norwr.i.ingame_menu_enabled = false;
+      blkcnt = DIV_ROUND_UP(norsize, NOR_BLOCK_SIZE);
       if (!flashinfo.size) {
         spop.alert_msg = "Unknown NOR chip";
         return;
@@ -2731,7 +2743,7 @@ static void keypress_popup_norwrite(unsigned newkeys) {
           return;
         }
         unsigned errc = ez_nor_write_game(info->romfn, info->romfs, &info->romh, p,
-                                          info->rtc_patch_enabled, ne.blkmap[0], blkcnt,
+                                          info->rtc_patch_enabled, norsize, trampoff, ne.blkmap[0], blkcnt,
                                           &ne.gattrs, loadrom_progress);
         #else
         flashmgr_allocate_blocks(ne.blkmap, blkcnt, (t_reg_entry*)&sdr_state->nordata);
@@ -2832,7 +2844,7 @@ static void keypress_popup_norload(unsigned newkeys) {
   }
 
   // Disable cheat loading if no cheats are avail, or IGM is disabled
-  if (!spop.p.norld.l.cheats_found || !uses_igm)
+  if (!spop.p.norld.l.cheats_found || !uses_igm || IS_OMEGA)
     spop.p.norld.l.use_cheats = false;
 
   if (newkeys & KEY_BUTTA) {
@@ -2846,12 +2858,12 @@ static void keypress_popup_norload(unsigned newkeys) {
       #ifdef EZFLASH_OMEGA
       if (recent_menu)
         insert_recent_flush(e->game_name, FLAG_RECENT_NOR);
-      ez_launch_nor((uint8_t*)&e->gamecode, e->blkmap[0], e->numblks, GET_GATTR_SAVEM(e->gattrs),
+      ez_launch_nor(e->game_name, uses_igm, (uint8_t*)&e->gamecode, e->blkmap[0], e->numblks, GET_GATTR_SAVEM(e->gattrs),
                     e->gattrs & GATTR_EZMANUALSAVE, spop.p.norld.l.savefn,
                     spop.p.norld.l.sram_load_type, spop.p.norld.l.sram_save_type,
                     uses_rtc ? &(t_rtc_info){
                       .timestamp = spop.p.norld.l.rtcval, .ts_step = rtcspeed_default } : NULL);
-      (void)st; (void)uses_dsave; (void)uses_igm;
+      (void)st; (void)uses_dsave;
       spop.alert_msg = msgs[lang_id][MSG_ERR_SAVEPR];
       #else
 

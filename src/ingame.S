@@ -53,6 +53,9 @@
 
 #include "gba_regs.h"
 #include "directsave.h"
+#ifdef EZFLASH_OMEGA
+  #include "ezomega_regs.h"
+#endif
 
 // This is ARM code, placed in SDRAM (at the end of it usually). It is
 // used to initialize and handle IRQs, and launch the menu from IWRAM.
@@ -90,6 +93,15 @@ def_symbol(ingame_menu):
   nop
 
 // Ingame menu entry via NOR trampoline
+#ifdef EZFLASH_OMEGA
+// Entry via ezomega_trampoline.S, everything is already mapped (cheats not supported).
+def_symbol(igm_trampoline_nocheats):
+  str pc, running_on_nor     // Write non-zero value there
+  b omega_mapped
+  nop; nop
+def_symbol(igm_trampoline_cheats):
+  nop; nop; nop; nop
+#else
 def_symbol(igm_trampoline_nocheats):
   pop {r1}                   // Save WAITCNT to the reserved slot
   str r1, saved_waitcnt
@@ -103,6 +115,7 @@ def_symbol(igm_trampoline_cheats):
 
   str pc, running_on_nor
   b ingame_menu_mid_entrypoint_cheats
+#endif
 
 // Informational data for the loader (read-only).
 ingame_payload_size:
@@ -131,41 +144,26 @@ savestate_pattern:     .fill 256, 1, 0          // File name pattern (NULL termi
 #ifdef EZFLASH_OMEGA
 // Filled by the loader, must match t_igmenu.
 .globl omega_game_delta
+.globl omega_game_page
 omega_window:          .word 0x0    // PSRAM window (register value) where we live
 omega_game_delta:      .word 0x0    // Add it to window addresses to get game addresses
+omega_game_page:       .word EZ_PAGE_PSRAM
+omega_tramp_handler:   .word 0x0    // Trampoline IRQ handler, if we use it
 #endif
 
 
 #ifdef EZFLASH_OMEGA
 
-// PSRAM is read-only when the game is mapped. The kernel mapping has a writable
-// window at 0x08800000, so we switch mappings on entry and exit. That must be
-// done from RAM, so we run this small routine from the (IRQ) stack.
-#define OMEGA_STUB_SIZE    64
-
-omega_switch_stub:          // Writes two cart registers and jumps to LR
-1:
-  strh r1, [r0]             // 0x09FE0000 = 0xD200
-  mov  ip, $0x08000000
-  strh r2, [ip]             // 0x08000000 = 0x1500
-  strh r1, [ip, r3]!        // 0x08020000 = 0xD200
-  strh r2, [ip, r3]!        // 0x08040000 = 0x1500
-  strh r5, [r4]             // Actual register write
-  sub  ip, r0, $0x20000
-  strh r2, [ip]             // 0x09FC0000 = 0x1500
-  cmp  r4, r6
-  movne r4, r6
-  movne r5, r7
-  bne  1b
-  mov  pc, lr
-  .fill 3, 4, 0             // Pad to OMEGA_STUB_SIZE
+// Runs from the stack, see ezomega_regs.h
+omega_switch_stub:
+  OMEGA_SWITCH_STUB
 
 omega_enter_regs:           // r0-r5: kernel mapping goes first
   .word 0x09FE0000, 0xD200, 0x1500, 0x20000
   .word 0x09880000, 0x8002
 omega_exit_regs:            // r0-r7: window zero first, then the game mapping
   .word 0x09FE0000, 0xD200, 0x1500, 0x20000
-  .word 0x09860000, 0x0000, 0x09880000, 0x0200
+  .word 0x09860000, 0x0000, 0x09880000, EZ_PAGE_PSRAM
 
 // Copies the stub to the stack, clobbers r0-r7 and ip.
 .macro push_omega_stub
@@ -308,8 +306,12 @@ omega_mapped:
   #endif
 
   // Calculate the sob_addr (payload base address)
+  #ifdef EZFLASH_OMEGA
+     adrl r0, ingame_menu
+  #else
   9: mov r0, pc;
      sub r0, $(9b - ingame_menu + 8);
+  #endif
      str r0, sob_addr
 
   // Calculate the spill addr
@@ -512,6 +514,14 @@ omega_mapped:
   cmp r2, $0
   beq 1f
 
+  #ifdef EZFLASH_OMEGA
+    // The game cannot see the menu, restore everything from here and use the trampoline.
+    ldr r0, omega_tramp_handler
+    str r0, [r1, #-4]
+    ldr r1, spill_addr
+    b restore_regs
+1:
+  #else
     ldr r0, [r1, #-4]          // Load the IRQ handler address
     bic r0, $0x0ff             // Find base address, payload is always 1KB aligned
     bic r0, $0x300             // Find base address, payload is always 1KB aligned
@@ -522,6 +532,7 @@ omega_mapped:
     addne r0, r0, $FLASH_IGM_TRAMP_CHEATS_OFF
 
 1:
+  #endif
   str r0, [r1, #-4]
 
   #ifdef EZFLASH_OMEGA
@@ -549,6 +560,7 @@ omega_game_mapped:
   ldr r1, spill_addr
   #endif
 
+restore_regs:
   // Restore timer control regs (to r11-r14)
   ldrh r11, [r1], #2
   ldrh r12, [r1], #2
@@ -653,11 +665,38 @@ omega_game_mapped:
   ldmia r1!, {r4-r11}    // Load save registers (r4-r11)
 
   #ifdef EZFLASH_OMEGA
+  ldr r1, running_on_nor
+  cmp r1, $0
+  bne return_to_remote
+
   ldr r1, saved_waitcnt              // Restore the game's cart timings
   str r1, [r2, #REG_WAITCNT]
   mov r0, r2                         // IRQ handlers are called with this value
-  #endif
+  ldr pc, [r2, #-12]
 
+return_to_remote:
+  // Map the game again. We cannot run from the cart anymore, so place everything in the
+  // stack: the switch stub, some code that runs afterwards, and the regs to restore.
+  ldr r1, saved_waitcnt
+  push {r1, r4-r7, lr}
+  adrl ip, omega_tail_code
+  ldmia ip, {r0-r3, ip}
+  push {r0-r3, ip}
+  add lr, sp, $0                     // The stub returns to the tail code
+  push_omega_stub
+  adrl ip, omega_exit_regs
+  ldmia ip, {r0-r7}
+  ldr r7, omega_game_page
+  mov pc, sp
+
+omega_tail_code:
+  add sp, sp, $(OMEGA_STUB_SIZE + 5*4)
+  pop {r1, r4-r7, lr}
+  mov r0, $0x04000000                // IRQ handlers are called with this value
+  str r1, [r0, #REG_WAITCNT]         // Restore the game's cart timings
+  ldr pc, [r0, #-12]
+
+  #else
   // Check whether we are running from SDRAM or NOR
   ldr r1, running_on_nor
   cmp r1, $0
@@ -676,7 +715,6 @@ return_to_nor:
   ldr r3, saved_waitcnt              // Load the WAITCNT value to restore.
   sub pc, sp, $(4*5)                 // Jump to SP-20 to execute the copied insts.
 
-
 ingame_menu_mid_entrypoint_cheats:
   // Entrypoint for cheats enabled (from NOW). Often we just process cheats.
   push {r5-r6, lr}
@@ -689,8 +727,10 @@ ingame_menu_mid_entrypoint_cheats:
   cmp r2, r1, lsl #16        // Compare the lowest 16 bits only!
   bne return_to_nor          // Exiting to NOR is a bit more convoluted!
   b ingame_menu_entry        // Key combo match, launch menu
+  #endif
 
 
+#ifndef EZFLASH_OMEGA
 tramp_code:
   strh r1, [r0]                      // Map NOR again (read only)
   strh r1, [r0]
@@ -701,6 +741,7 @@ tramp_data:
   .word 0x09FFFFFE
   .word 0x0000A55A
   .word 0x04000000
+#endif
 
 // Some constants that, for some reason, don't wanna go into the pool
 sob_addr:

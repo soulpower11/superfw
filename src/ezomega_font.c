@@ -26,6 +26,7 @@
 #include <string.h>
 
 #include "common.h"
+#include "compiler.h"
 #include "gbahw.h"
 #include "ezomega.h"
 #include "ingame.h"
@@ -123,6 +124,7 @@ static void copy_font_data(uint32_t dst, uint32_t srcoff, unsigned size) {
 
 // Writes a font pack to the PSRAM offset. Characters come from the menu itself and
 // from the cheat names. Must not be used to write to the first PSRAM window.
+NOINLINE
 void ez_write_small_font(uint32_t offset, const uint8_t *cheats, unsigned cheats_size) {
   uint16_t glyphs[MAX_GLYPHS];
   unsigned cnt = find_glyphs((uint8_t*)&ingame_menu_payload, ingame_menu_payload_size, glyphs, 0);

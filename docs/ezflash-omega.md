@@ -64,7 +64,10 @@ Hardware notes
 Known limitations
 -----------------
 
- - No in-game menu for NOR games nor for 16MiB games with EEPROM.
+ - NOR games and 16MiB games with EEPROM use a small trampoline for the in-game menu,
+   since they cannot see it. It needs some unused space in the ROM (not in the case of
+   most NOR games, they can grow). Cheats are not available for these games.
+ - NOR games that were written by previous versions must be written again to use the menu.
  - Some 32MiB games do not have enough free space for the in-game menu.
  - Games written to NOR by EZ-Flash's kernel cannot be used, they must be erased.
 
@@ -74,6 +77,7 @@ Source files
  - `src/ezomega_driver.c`: cart registers and SD card access.
  - `src/ezomega_loader.c`: saves, ROM loading and launching.
  - `src/ezomega_nor.c`: game NOR and kernel backup.
+ - `src/ezomega_trampoline.S`: in-game menu entry for games that cannot see the menu.
  - `src/ezomega_rtc.c`: clock battery test.
  - `src/ezomega_font.c`: reduced font for the in-game menu.
  - `src/ezomega_special.c`: patches for specific games.

@@ -184,7 +184,7 @@ INFILES=src/gba_ewram_crt0.S \
 
 ifeq ($(BOARD),ezomega)
   INFILES := $(filter-out src/flash.c src/supercard_%,$(INFILES)) \
-             src/ezomega_driver.c src/ezomega_loader.c src/ezomega_rtc.c src/ezomega_font.c \
+             src/ezomega_driver.c src/ezomega_loader.c src/ezomega_rtc.c src/ezomega_font.c src/ezomega_trampoline.S \
              src/ezomega_nor.c src/ezomega_special.c
   MENUFILES := $(filter-out src/supercard_%,$(MENUFILES)) src/ezomega_driver.c
 endif

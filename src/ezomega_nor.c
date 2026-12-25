@@ -286,9 +286,9 @@ bool ez_nor_allocate(uint8_t *blockmap, unsigned nalloc, t_reg_entry *ndata) {
 NOINLINE
 unsigned ez_nor_write_game(
   const char *fn, uint32_t fs, const t_rom_header *hdr, const t_patch *ptch,
-  bool rtc_patches, unsigned startblk, unsigned numblks, uint8_t *attrs, progress_fn progress
+  bool rtc_patches, uint32_t romsz, uint32_t trampoff,
+  unsigned startblk, unsigned numblks, uint8_t *attrs, progress_fn progress
 ) {
-  const uint32_t romsz = ez_effective_romsize(hdr->gcode, fs);
   if (!startblk || !flashinfo.size || romsz > numblks * NOR_BLOCK_SIZE || startblk + numblks > NOR_BLOCK_COUNT)
     return ERR_FLASH_OP;
 
@@ -324,11 +324,14 @@ unsigned ez_nor_write_game(
     if (!base) {
       if (ez_special_prepare((void*)EZ_PSRAM_WINDOW, fs, hdr->gcode, ptch) & EZSPECIAL_MANUALSAVE)
         *attrs |= GATTR_EZMANUALSAVE;
-      fix_gba_header((uint16_t*)EZ_PSRAM_WINDOW);
     }
     if (ptch)
-      patch_apply_rom((uint8_t*)EZ_PSRAM_WINDOW, piece, base, false, ptch, rtc_patches, 0, 0);
+      patch_apply_rom((uint8_t*)EZ_PSRAM_WINDOW, piece, base, false, ptch, rtc_patches, trampoff ? GBA_ROM_BASE + trampoff : 0, 0);
     ez_special_apply((void*)EZ_PSRAM_WINDOW, base, piece);
+    if (!base)
+      fix_gba_header((uint16_t*)EZ_PSRAM_WINDOW);
+    if (trampoff >= base && trampoff - base < piece && trampoff)
+      ez_psram_write(STAGE_WINDOW * EZ_PSRAM_WINSIZE + trampoff - base, ez_trampoline, ez_trampoline_size);
     ez_set_psram_window(0);
 
     // Erase and program each sector, and verify it.

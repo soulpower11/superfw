@@ -61,6 +61,8 @@ typedef struct {
 #ifdef EZFLASH_OMEGA
   uint32_t omega_window;               // PSRAM window register value
   uint32_t omega_game_delta;           // Game address - window address
+  uint32_t omega_game_page;            // ROM page where the game lives
+  uint32_t omega_tramp_handler;        // Trampoline IRQ handler address (if any)
 #endif
 } t_igmenu;
 
