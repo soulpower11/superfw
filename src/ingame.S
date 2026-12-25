@@ -94,10 +94,10 @@ def_symbol(ingame_menu):
 
 // Ingame menu entry via NOR trampoline
 #ifdef EZFLASH_OMEGA
-// Entry via ezomega_trampoline.S, everything is already mapped (cheats not supported).
+// Entry via ezomega_trampoline.S, everything is already mapped.
 def_symbol(igm_trampoline_nocheats):
   str pc, running_on_nor     // Write non-zero value there
-  b omega_mapped
+  b omega_remote_entry
   nop; nop
 def_symbol(igm_trampoline_cheats):
   nop; nop; nop; nop
@@ -274,6 +274,30 @@ ingame_menu_entrypoint_cheats:
   cmp r2, r1, lsl #16        // Compare the lowest 16 bits only!
   ldrne pc, [r0, #-12]       // Key combo mismatch, resume executing the user's IRQ handler
 
+  #ifdef EZFLASH_OMEGA
+  b ingame_menu_entry
+
+omega_remote_entry:
+  // Same as above, but the game (and its IRQ handler) is not mapped here.
+  add sp, $OMEGA_STUB_SIZE
+  pop {r1, r4-r7, lr}
+  str r1, saved_waitcnt
+  ldr r1, use_cheats_irq
+  cmp r1, $0
+  beq omega_entered                  // The trampoline has already checked the keys
+
+  push {r5-r6, lr}
+  bl cheat_process_arm
+  pop {r5-r6, lr}
+
+  mov r0, $0x04000000
+  ldr r2, (ingame_menu_hotkey + 2)
+  ldr r1, [r0, #REG_P1]
+  cmp r2, r1, lsl #16
+  beq omega_entered
+  b return_to_remote
+  #endif
+
   // Enter menu mode!
 ingame_menu_entry:
 
@@ -297,6 +321,7 @@ omega_mapped:
   add sp, $OMEGA_STUB_SIZE
   pop {r1, r4-r7, lr}
   str r1, saved_waitcnt
+omega_entered:
   #else
   // Enable writing to SDRAM, since we store/spill data here!
   mov r0, $0x5
@@ -517,6 +542,9 @@ omega_mapped:
   #ifdef EZFLASH_OMEGA
     // The game cannot see the menu, restore everything from here and use the trampoline.
     ldr r0, omega_tramp_handler
+    ldr r2, use_cheats_irq
+    cmp r2, $0
+    addne r0, r0, $(EZ_TRAMP_CHEATS_OFF - EZ_TRAMP_HANDLER_OFF)
     str r0, [r1, #-4]
     ldr r1, spill_addr
     b restore_regs

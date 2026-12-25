@@ -2896,7 +2896,7 @@ static void keypress_popup_norload(unsigned newkeys) {
   }
 
   // Disable cheat loading if no cheats are avail, or IGM is disabled
-  if (!spop.p.norld.l.cheats_found || !uses_igm || IS_OMEGA)
+  if (!spop.p.norld.l.cheats_found || !uses_igm)
     spop.p.norld.l.use_cheats = false;
 
   if (newkeys & KEY_BUTTA) {
@@ -2910,7 +2910,7 @@ static void keypress_popup_norload(unsigned newkeys) {
       #ifdef EZFLASH_OMEGA
       if (recent_menu)
         insert_recent_flush(e->game_name, FLAG_RECENT_NOR);
-      ez_launch_nor(e->game_name, uses_igm, (uint8_t*)&e->gamecode, e->blkmap[0], e->numblks, GET_GATTR_SAVEM(e->gattrs),
+      ez_launch_nor(e->game_name, uses_igm, spop.p.norld.l.use_cheats ? spop.p.norld.l.cheats_size : 0, (uint8_t*)&e->gamecode, e->blkmap[0], e->numblks, GET_GATTR_SAVEM(e->gattrs),
                     e->gattrs & GATTR_EZMANUALSAVE, spop.p.norld.l.savefn,
                     spop.p.norld.l.sram_load_type, spop.p.norld.l.sram_save_type,
                     uses_rtc ? &(t_rtc_info){

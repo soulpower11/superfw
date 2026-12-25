@@ -369,7 +369,8 @@ static uint32_t load_igm(
   memcpy(igm.statefile_pattern, sfn, sizeof(igm.statefile_pattern));
 
   igm.omega_window = (offset / EZ_PSRAM_WINSIZE) << 12;
-  igm.omega_game_delta = GBA_ROM_BASE + offset - baddr;
+  // Cheats run from there in that case, since the game cannot see them.
+  igm.omega_game_delta = trampoff ? 0 : GBA_ROM_BASE + offset - baddr;
   igm.omega_game_page = game_page;
   igm.omega_tramp_handler = trampoff ? GBA_ROM_BASE + trampoff + EZ_TRAMP_HANDLER_OFF : 0;
 
@@ -626,8 +627,6 @@ unsigned ez_launch_gba(
   uint32_t igm_off = 0, igm_space = 0, trampoff = 0;
   if (ingame_menu && !ez_find_igm_space(hdr->gcode, fs, ptch, cheats_size, blankoff, &igm_off, &igm_space, &trampoff))
     return ERR_NO_PAYLOAD_SPACE;
-  if (trampoff)
-    cheats_size = 0;                   // They would need to switch mappings on every frame
   const uint32_t igm_entry = trampoff ? trampoff : igm_off;
 
   const uint8_t mode = guess_savemode(hdr->gcode, fs, ptch);
@@ -696,7 +695,7 @@ unsigned ez_launch_gba(
 
 NOINLINE
 unsigned ez_launch_nor(
-  const char *fn, bool ingame_menu,
+  const char *fn, bool ingame_menu, unsigned cheats_size,
   const uint8_t *gcode, unsigned startblk, unsigned numblks, int save_type, bool manual_save,
   const char *savefn, t_sram_load_policy loadp, t_sram_save_policy savep,
   const t_rtc_info *rtcinfo
@@ -720,18 +719,20 @@ unsigned ez_launch_nor(
   const uint16_t page = startblk * (NOR_BLOCK_SIZE / (128*1024));
   uint32_t trampoff = 0;
   if (ingame_menu) {
-    uint32_t inst, code[8];
+    uint32_t inst, code[EZ_TRAMP_SPACE / 4];
     flash_read(startblk * NOR_BLOCK_SIZE, (uint8_t*)&inst, sizeof(inst));
     trampoff = ((inst & 0xFFFFFF) << 2) + 8;
     if (trampoff + EZ_TRAMP_SPACE > romsize)
       trampoff = 0;
     else {
       flash_read(startblk * NOR_BLOCK_SIZE + trampoff, (uint8_t*)code, sizeof(code));
-      if (memcmp(code, ez_trampoline, sizeof(code)))
+      if (memcmp(code, ez_trampoline, EZ_TRAMP_HANDLER_OFF))
         trampoff = 0;                  // The menu cannot be used
+      else if (memcmp(code, ez_trampoline, ez_trampoline_size))
+        cheats_size = 0;               // Written by some old version, without cheats
     }
     if (trampoff)
-      load_igm(EZ_REMOTE_IGM_OFFSET, EZ_PSRAM_WINSIZE, fn, rtcinfo != NULL, 0, page, trampoff);
+      load_igm(EZ_REMOTE_IGM_OFFSET, EZ_PSRAM_WINSIZE, fn, rtcinfo != NULL, cheats_size, page, trampoff);
   }
 
   char info[64];

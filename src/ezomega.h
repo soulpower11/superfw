@@ -65,7 +65,7 @@ unsigned ez_nor_write_game(
 // Makes a backup of the kernel, returns its file name (64 byte buffer)
 bool ez_backup_kernel(char *kernelfn, progress_fn progress);
 unsigned ez_launch_nor(
-  const char *fn, bool ingame_menu,
+  const char *fn, bool ingame_menu, unsigned cheats_size,
   const uint8_t *gcode, unsigned startblk, unsigned numblks, int save_type, bool manual_save,
   const char *savefn, t_sram_load_policy loadp, t_sram_save_policy savep,
   const t_rtc_info *rtcinfo);

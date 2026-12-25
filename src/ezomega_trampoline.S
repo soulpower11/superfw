@@ -42,8 +42,18 @@ ez_trampoline:
 tramp_handler:                 // Must be at EZ_TRAMP_HANDLER_OFF
   ldrb r1, [r0, #REG_IF]       // r0 is 0x04000000, set by the BIOS
   tst r1, $0x1                 // Check for V-Blank interrupt
-  ldreq pc, [r0, #-12]         // Go to the user's IRQ handler
+  bne check_keys
+  ldr pc, [r0, #-12]           // Go to the user's IRQ handler
 
+tramp_cheats_handler:          // Must be at EZ_TRAMP_CHEATS_OFF
+  // Used if there is any active cheat: the menu code runs them on every V-Blank and
+  // then checks the keys on its own.
+  ldrb r1, [r0, #REG_IF]
+  tst r1, $0x1
+  ldreq pc, [r0, #-12]
+  b enter_menu
+
+check_keys:
   ldr r3, [r0, #REG_P1]
   mrs r2, CPSR
   msr CPSR_c, $0x97            // Move to ABORT mode, to read LR.
@@ -51,6 +61,7 @@ tramp_handler:                 // Must be at EZ_TRAMP_HANDLER_OFF
   msr CPSR_cxs, r2             // Preserves the flags
   ldrne pc, [r0, #-12]
 
+enter_menu:
   // Same state that ingame_menu_entry (see ingame.S) has when jumping to omega_mapped
   ldr r1, [r0, #REG_WAITCNT]
   str r0, [r0, #REG_WAITCNT]
@@ -83,4 +94,10 @@ ez_trampoline_size:
 
 .if (tramp_handler - ez_trampoline) != EZ_TRAMP_HANDLER_OFF
   .error "Bad trampoline handler offset"
+.endif
+.if (tramp_cheats_handler - ez_trampoline) != EZ_TRAMP_CHEATS_OFF
+  .error "Bad trampoline cheats handler offset"
+.endif
+.if (ez_trampoline_end - ez_trampoline) > EZ_TRAMP_SPACE
+  .error "The trampoline is too big"
 .endif

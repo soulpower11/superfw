@@ -40,6 +40,7 @@
 #define EZ_REMOTE_IGM_WINDOW 0x2000           // Register value
 
 #define EZ_TRAMP_HANDLER_OFF (8*4)            // Offsets in ezomega_trampoline.S
+#define EZ_TRAMP_CHEATS_OFF  (12*4)
 #define EZ_TRAMP_SPACE       512              // Space reserved for it
 
 #ifdef __ASSEMBLER__

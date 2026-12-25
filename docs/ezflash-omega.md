@@ -71,8 +71,9 @@ Known limitations
 
  - NOR games and 16MiB games with EEPROM use a small trampoline for the in-game menu,
    since they cannot see it. It needs some unused space in the ROM (not in the case of
-   most NOR games, they can grow). Cheats are not available for these games.
- - NOR games that were written by previous versions must be written again to use the menu.
+   most NOR games, they can grow). Active cheats switch mappings on every frame.
+ - NOR games that were written by previous versions must be written again to use the menu
+   and the cheats.
  - Some 32MiB games do not have enough free space for the in-game menu.
  - Games written to NOR by EZ-Flash's kernel cannot be used, they must be erased.
 
