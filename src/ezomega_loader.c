@@ -34,6 +34,8 @@
 #include "save.h"
 #include "settings.h"
 #include "util.h"
+#include "crc.h"
+#include "nanoprintf.h"
 #include "fatfs/ff.h"
 
 #pragma GCC optimize ("Os")
@@ -43,6 +45,9 @@
 #define LOAD_BS              (8*1024)
 #define ING_PALETTE_BASE     240             // Same as in loader.c
 #define NOSAVE_FILEPATH      "/.superfw/nosave.tmp"
+#define IGM_FILEPATH         "/.superfw/igm.tmp"
+#define LOG_FILEPATH         "/.superfw/omega.log"
+#define LOG_MAXSIZE          (16*1024)
 
 // Save modes, as understood by the cart.
 #define EZSAVE_NONE          0x00
@@ -63,6 +68,8 @@
 #define EZTBL_SAVEMAP        (0x200 / 4)
 
 extern FATFS sdfs;
+
+static bool verify_rom(FIL *fd, uint32_t start, uint32_t end, uint32_t offset);
 
 static unsigned savemode_size(uint8_t mode) {
   switch (mode) {
@@ -220,20 +227,14 @@ static void copy_assets(uint32_t offset, const uint8_t *src, unsigned size) {
   }
 }
 
-static void load_igm(uint32_t offset, uint32_t space, const char *fn, bool rtc_patches, unsigned cheats) {
+// Returns the size of the menu image (what comes after it is scratch space).
+static uint32_t load_igm(uint32_t offset, uint32_t space, const char *fn, bool rtc_patches, unsigned cheats) {
   const unsigned menu_size = ingame_menu_payload.menu_rsize;
   const uint32_t baddr = EZ_PSRAM_WINDOW + (offset % EZ_PSRAM_WINSIZE);
+  const unsigned fontsz = ez_small_font_size();
+  const uint8_t *cheatptr = (uint8_t*)&ROM_FONTBASE_U8[font_block_size()];
 
-  // Use the full font, unless that leaves no space for savestates.
-  const unsigned fullsz = font_block_size();
-  const bool use_full = menu_size + fullsz + cheats + SAVESTATE_SLOT_SIZE <= space;
-  const unsigned fontsz = use_full ? fullsz : ez_small_font_size();
-  const uint8_t *cheatptr = (uint8_t*)&ROM_FONTBASE_U8[fullsz];
-
-  if (use_full)
-    copy_assets(offset + menu_size, (uint8_t*)ROM_FONTBASE_U8, fullsz);
-  else
-    ez_write_small_font(offset + menu_size, cheatptr, cheats);
+  ez_write_small_font(offset + menu_size, cheatptr, cheats);
   copy_assets(offset + menu_size + fontsz, cheatptr, cheats);
 
   ez_psram_write(offset, &ingame_menu_payload, ROUND_UP2(ingame_menu_payload_size, 2));
@@ -267,6 +268,76 @@ static void load_igm(uint32_t offset, uint32_t space, const char *fn, bool rtc_p
   igm.omega_game_delta = GBA_ROM_BASE + offset - baddr;
 
   ez_psram_write(offset, &igm, sizeof(igm));
+  return menu_size + fontsz + cheats;
+}
+
+// Some blocks have no actual data, just space used by the menu while it runs.
+static bool is_igm_scratch(uint32_t off) {
+  return off >= ingame_menu_payload_size && off + LOAD_BS <= ingame_menu_payload.menu_rsize;
+}
+
+// Saves the menu image to a file, since the cart is not careful when loading ROMs: it
+// can write past the end of the ROM.
+static bool backup_igm(uint32_t offset, uint32_t size) {
+  FIL fd;
+  if (FR_OK != f_open(&fd, IGM_FILEPATH, FA_WRITE | FA_CREATE_ALWAYS))
+    return false;
+
+  bool ok = true;
+  for (uint32_t i = 0; i < size && ok; i += LOAD_BS) {
+    if (is_igm_scratch(i))
+      continue;
+    UINT wrbytes;
+    uint32_t tmp[LOAD_BS/4];
+    const unsigned chunk = MIN(LOAD_BS, size - i);
+    ez_set_psram_window(offset / EZ_PSRAM_WINSIZE);
+    dma_memcpy16(tmp, (void*)(EZ_PSRAM_WINDOW + offset % EZ_PSRAM_WINSIZE + i), LOAD_BS / 2);
+    ez_set_psram_window(0);
+    ok = FR_OK == f_write(&fd, tmp, chunk, &wrbytes) && wrbytes == chunk;
+  }
+  return (FR_OK == f_close(&fd)) && ok;
+}
+
+// Restores any damaged part. Returns the number of blocks fixed, or negative on error.
+static int restore_igm(uint32_t offset, uint32_t size) {
+  FIL fd;
+  if (FR_OK != f_open(&fd, IGM_FILEPATH, FA_READ))
+    return -1;
+
+  int ret = 0;
+  for (uint32_t i = 0; i < size; i += LOAD_BS) {
+    if (is_igm_scratch(i))
+      continue;
+    UINT rdbytes;
+    uint32_t tmp[LOAD_BS/4];
+    const unsigned chunk = MIN(LOAD_BS, size - i);
+    if (FR_OK != f_read(&fd, tmp, chunk, &rdbytes) || rdbytes != chunk) {
+      ret = -1;
+      break;
+    }
+    ez_set_psram_window(offset / EZ_PSRAM_WINSIZE);
+    if (memcmp(tmp, (void*)(EZ_PSRAM_WINDOW + offset % EZ_PSRAM_WINSIZE + i), chunk)) {
+      ez_psram_write(offset + i, tmp, ROUND_UP2(chunk, 2));
+      ret++;
+    }
+    ez_set_psram_window(0);
+  }
+  f_close(&fd);
+  return ret;
+}
+
+// Small log, useful to know how the cart behaves.
+static void write_log(const char *fn, const char *info) {
+  FIL fd;
+  if (FR_OK != f_open(&fd, LOG_FILEPATH, FA_WRITE | FA_OPEN_ALWAYS))
+    return;
+  if (f_size(&fd) > LOG_MAXSIZE)
+    f_truncate(&fd);
+  UINT wr;
+  f_lseek(&fd, f_size(&fd));
+  f_write(&fd, fn, strlen(fn), &wr);
+  f_write(&fd, info, strlen(info), &wr);
+  f_close(&fd);
 }
 
 // Loads part of a file at a given PSRAM offset. Must be sector aligned, except for the end.
@@ -295,7 +366,8 @@ static bool load_file(const char *fn, uint32_t offset, uint32_t *size, progress_
   FIL fd;
   if (FR_OK != f_open(&fd, fn, FA_READ))
     return false;
-  const bool ok = load_range(&fd, 0, f_size(&fd), offset, progress);
+  const bool ok = load_range(&fd, 0, f_size(&fd), offset, progress) &&
+                  verify_rom(&fd, 0, f_size(&fd), offset);
   if (size)
     *size = f_size(&fd);
   f_close(&fd);
@@ -327,7 +399,7 @@ static bool fill_file_map(FIL *fd, uint32_t *map, unsigned maxwords) {
 }
 
 // Checks some sectors, to be sure that the cart did what we think it did.
-static bool verify_rom(FIL *fd, uint32_t start, uint32_t end) {
+static bool verify_rom(FIL *fd, uint32_t start, uint32_t end, uint32_t offset) {
   #define VERIFY_COUNT   32
   if (start >= end || end - start < 1024)
     return true;
@@ -342,8 +414,15 @@ static bool verify_rom(FIL *fd, uint32_t start, uint32_t end) {
     if (FR_OK != f_lseek(fd, off) || FR_OK != f_read(fd, tmp, sizeof(tmp), &rdbytes) || rdbytes != sizeof(tmp))
       return false;
 
-    ez_set_psram_window(off / EZ_PSRAM_WINSIZE);
-    const bool ok = !memcmp(tmp, (void*)(EZ_PSRAM_WINDOW + off % EZ_PSRAM_WINSIZE), sizeof(tmp));
+    // Emulators might not have a nice size, the block could be split in two windows.
+    uint32_t rtmp[512/4];
+    for (unsigned j = 0; j < sizeof(rtmp) / 2; j++) {
+      const uint32_t addr = offset + off + j * 2;
+      if (!j || !(addr % EZ_PSRAM_WINSIZE))
+        ez_set_psram_window(addr / EZ_PSRAM_WINSIZE);
+      ((uint16_t*)rtmp)[j] = *(volatile uint16_t*)(EZ_PSRAM_WINDOW + addr % EZ_PSRAM_WINSIZE);
+    }
+    const bool ok = !memcmp(tmp, rtmp, sizeof(tmp));
     ez_set_psram_window(0);
     if (!ok)
       return false;
@@ -355,7 +434,7 @@ static bool verify_rom(FIL *fd, uint32_t start, uint32_t end) {
 // on its own, if we provide a list of sectors, which is way faster.
 static bool load_rom(
   const char *fn, uint32_t fs, uint32_t *table,
-  uint32_t gap_start, uint32_t gap_end, progress_fn progress
+  uint32_t gap_start, uint32_t gap_end, bool allow_hw, uint32_t *loaded, progress_fn progress
 ) {
   FIL fd;
   if (FR_OK != f_open(&fd, fn, FA_READ))
@@ -369,7 +448,7 @@ static bool load_rom(
     hwsize = (MIN(fs, gap_start) / clsize) * clsize;
 
   // Too small, or slow loading requested.
-  if (hwsize < 256*1024 || use_slowld)
+  if (hwsize < 256*1024 || !allow_hw)
     hwsize = 0;
 
   if (hwsize) {
@@ -379,32 +458,23 @@ static bool load_rom(
     hwtable[EZTBL_COPYMODE] = 1;
     if (!fill_file_map(&fd, hwtable, EZTBL_ROMSIZE) ||
         !ez_send_table_and_load(hwtable, hwsize, progress) ||
-        !verify_rom(&fd, 0, hwsize))
+        !verify_rom(&fd, 0, hwsize, 0))
       hwsize = 0;                // Load it on our own then.
   }
+  *loaded = hwsize;
 
   // Load the remaining data.
   const uint32_t lowend = gap ? MIN(fs, gap_start) : fs;
   const bool ok = load_range(&fd, hwsize, lowend, 0, progress) &&
-                  verify_rom(&fd, hwsize, lowend) &&
+                  verify_rom(&fd, hwsize, lowend, 0) &&
                   (!gap || (load_range(&fd, gap_end, fs, 0, progress) &&
-                            verify_rom(&fd, gap_end, fs)));
+                            verify_rom(&fd, gap_end, fs, 0)));
   f_close(&fd);
 
   // The table must have the right ROM size.
   if (hwsize != fs)
     ez_send_table(table);
   return ok;
-}
-
-// Checks that the menu is still there after loading the ROM.
-static bool check_igm(uint32_t offset) {
-  ez_set_psram_window(offset / EZ_PSRAM_WINSIZE);
-  const uint8_t *p = (uint8_t*)(EZ_PSRAM_WINDOW + offset % EZ_PSRAM_WINSIZE);
-  const bool ret = !memcmp(&p[sizeof(t_igmenu)], (uint8_t*)&ingame_menu_payload + sizeof(t_igmenu),
-                           ingame_menu_payload_size - sizeof(t_igmenu));
-  ez_set_psram_window(0);
-  return ret;
 }
 
 // The menu fonts and data are gone by now, so there is no way back.
@@ -446,13 +516,31 @@ unsigned ez_launch_gba(
     return ERR_SAVE_CANTWRITE;
 
   // Install the menu first, loading the ROM overwrites our assets.
-  if (ingame_menu)
-    load_igm(igm_off, igm_space, fn, rtcinfo != NULL, cheats_size);
+  bool allow_hw = !use_slowld;
+  uint32_t igm_size = 0, hwsize = 0;
+  if (ingame_menu) {
+    igm_size = load_igm(igm_off, igm_space, fn, rtcinfo != NULL, cheats_size);
+    if (allow_hw)
+      allow_hw = backup_igm(igm_off, igm_size);
+  }
 
-  if (!load_rom(fn, fs, table, igm_off, igm_off + igm_space, progress))
+  if (!load_rom(fn, fs, table, igm_off, igm_off + igm_space, allow_hw, &hwsize, progress))
     fatal_load_error();
-  if (ingame_menu && !check_igm(igm_off))
-    ingame_menu = false;               // Should never happen
+
+  // Try a few times, just in case that the cart is still writing.
+  int fixes[4] = {0};
+  if (ingame_menu && allow_hw) {
+    for (unsigned i = 0; i < ARRAY_SIZE(fixes) && (!i || fixes[i-1]); i++)
+      fixes[i] = restore_igm(igm_off, igm_size);
+    if (fixes[ARRAY_SIZE(fixes) - 1])
+      ingame_menu = false;             // Should never happen
+  }
+
+  char info[128];
+  npf_snprintf(info, sizeof(info), " size=%lx hw=%lx mode=%x igm=%d off=%lx len=%lx fix=%d,%d,%d,%d\n",
+               (unsigned long)fs, (unsigned long)hwsize, mode, ingame_menu, (unsigned long)igm_off,
+               (unsigned long)igm_size, fixes[0], fixes[1], fixes[2], fixes[3]);
+  write_log(fn, info);
 
   // Apply patches, one window at a time.
   const unsigned special = ez_special_prepare((void*)EZ_PSRAM_WINDOW, fs, hdr->gcode, ptch);
@@ -550,8 +638,17 @@ unsigned ez_launch_emu(
   if (ldinfo->hndlr)
     off += ldinfo->hndlr(&base[off], fn, fs);
 
-  if (!load_file(fn, off, NULL, progress))
-    fatal_load_error();
+  // Try it again if there is any error, there is nothing to lose.
+  const uint32_t emucrc = ds_crc16(base, off);
+  unsigned tries = 1;
+  while (!load_file(fn, off, NULL, progress))
+    if (++tries > 3)
+      fatal_load_error();
+
+  char info[128];
+  npf_snprintf(info, sizeof(info), " emu=%s len=%lx crc=%lx size=%lx tries=%d slow=%d ew=%d\n", ldinfo->emu_name,
+               (unsigned long)off, (unsigned long)emucrc, (unsigned long)fs, tries, use_slowld, use_fastew);
+  write_log(fn, info);
 
   boot_page(EZ_PAGE_PSRAM, false, true, true);
 }
