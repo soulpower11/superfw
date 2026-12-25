@@ -21,8 +21,13 @@
 #define NOR_ENTRY_MAGIC      0x6A7E60D1     // Change if compat requires it.
 
 // Flash (NOR) management
-#define NOR_FLASH_SIZE       (128*1024*1024)
-#define NOR_BLOCK_SIZE       (4*1024*1024)
+#ifdef EZFLASH_OMEGA
+  #define NOR_FLASH_SIZE     (64*1024*1024)
+  #define NOR_BLOCK_SIZE     (1*1024*1024)
+#else
+  #define NOR_FLASH_SIZE     (128*1024*1024)
+  #define NOR_BLOCK_SIZE     (4*1024*1024)
+#endif
 #define NOR_BLOCK_COUNT      (NOR_FLASH_SIZE / NOR_BLOCK_SIZE)
 #define NOR_GAMEBLOCK_COUNT  (NOR_BLOCK_COUNT - 1)
 #define MAX_GAME_BLOCKS      (32*1024*1024 / NOR_BLOCK_SIZE)
@@ -30,6 +35,7 @@
 #define GATTR_SAVEDS         0x80      // Uses Direct-Saving.
 #define GATTR_IGM            0x40      // IGM is enabled.
 #define GATTR_RTC            0x20      // RTC emulation is enabled.
+#define GATTR_EZMANUALSAVE   0x10      // EZ-Flash Omega: the game triggers SD card writes.
 #define GATTR_SAVETYPE_MSK   0x07      // Store the save type
 
 #define GATTR_SAVEM(p)       (p ? p->save_mode : 0x7)
@@ -72,5 +78,6 @@ bool flashmgr_load(uint32_t baseaddr, unsigned maxsize, t_reg_entry *ndata);
 bool flashmgr_store(uint32_t baseaddr, unsigned maxsize, t_reg_entry *ndata);
 bool flashmgr_allocate_blocks(uint8_t *blockmap, unsigned nalloc, t_reg_entry *ndata);
 bool flashmgr_wipe(uint32_t baseaddr, unsigned maxsize);
+bool ez_nor_allocate(uint8_t *blockmap, unsigned nalloc, t_reg_entry *ndata);    // EZ-Flash Omega
 
 
