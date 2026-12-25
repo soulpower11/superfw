@@ -12,8 +12,22 @@ are impossible or very complex to implement.
 
 Find the website and documentation at https://superfw.davidgf.net/
 
-This fork adds experimental support for the original EZ-Flash Omega, check
-[docs/ezflash-omega.md](docs/ezflash-omega.md).
+EZ-Flash Omega port
+-------------------
+
+This fork (`omega` branch) adds experimental support for the original EZ-Flash
+Omega. It does not support the Omega Definitive Edition. Read the warnings in the
+[release notes](https://github.com/soulpower11/superfw/releases) before using it,
+and check [docs/ezflash-omega.md](docs/ezflash-omega.md) for technical details.
+
+It is not made or supported by SuperFW's author nor EZ-Flash, please report any
+problems with the Omega version here and not to them.
+
+**AI note:** the Omega port (code, tests and documentation) was written by an AI
+model, Anthropic's Claude, directed by the owner of this fork. It has been tested
+in an emulator and by hand in one real cart, but the code has not been audited by
+an expert. Back up your saves and use it at your own risk. This only applies to
+the changes in this fork, not to the original SuperFW project.
 
 
 Installation
